@@ -45,6 +45,8 @@ impl AudioCapture {
                 "--channels=1",
                 "--format=f32",
                 "--container=raw",
+                "-P",
+                "{ application.name = \"COSMIC Dictation\", media.name = \"Voice Dictation\" }",
                 "-",
             ])
             .stdin(Stdio::null())
