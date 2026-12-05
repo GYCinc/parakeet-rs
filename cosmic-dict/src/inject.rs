@@ -65,27 +65,6 @@ pub fn split_unique_batches(chars: &[char]) -> Vec<&[char]> {
     batches
 }
 
-/// RAII guard guaranteeing modifiers are reset to `(0, 0, 0, 0)` on entry and before/after every burst.
-struct ModifierZeroGuard<'a> {
-    vk: &'a ZwpVirtualKeyboardV1,
-    conn: &'a Connection,
-}
-
-impl<'a> ModifierZeroGuard<'a> {
-    fn enter(vk: &'a ZwpVirtualKeyboardV1, conn: &'a Connection) -> Result<Self> {
-        vk.modifiers(0, 0, 0, 0);
-        conn.flush()?;
-        Ok(Self { vk, conn })
-    }
-}
-
-impl Drop for ModifierZeroGuard<'_> {
-    fn drop(&mut self) {
-        self.vk.modifiers(0, 0, 0, 0);
-        let _ = self.conn.flush();
-    }
-}
-
 /// RAII guard guaranteeing every virtual key press (`1`) is paired with a release (`0`).
 struct KeyPressGuard<'a> {
     vk: &'a ZwpVirtualKeyboardV1,
@@ -171,51 +150,62 @@ impl VirtualKeyboard {
         let release_ms = release_dur.as_millis().max(1) as u32;
         let chars: Vec<char> = text.chars().collect();
 
-        {
-            let _mod_guard = ModifierZeroGuard::enter(&self.vk, conn)?;
+        // `zwp_virtual_keyboard_v1` forbids `modifiers`/`key` before a `keymap` is installed, and
+        // cosmic-comp applies the fd-backed keymap asynchronously — so an immediate `modifiers`
+        // request can still trip its `MODIFIERS_BEFORE_KEYMAP`. Because our custom keymap already maps
+        // each key directly to its final keysym, no modifier request is needed at all: we send only
+        // key -> key, preceded by a settle frame so the keymap is active before any key fires.
+        for slice in split_unique_batches(&chars) {
+            let (keymap_str, char_to_evdev) = build_unicode_xkb_keymap(slice);
+            if char_to_evdev.is_empty() {
+                continue;
+            }
+            send_xkb_keymap(&self.vk, &keymap_str)?;
             queue.roundtrip(state)?;
 
-            for slice in split_unique_batches(&chars) {
-                let (keymap_str, char_to_evdev) = build_unicode_xkb_keymap(slice);
-                if char_to_evdev.is_empty() {
-                    continue;
+            // Wayland dispatches `keymap` strictly before the roundtrip replies, so once it returns
+            // the keymap is applied and it's safe to reset modifiers — required so a still-held
+            // Ctrl+Shift+D never makes the dictated text land as a shortcut in the focused client.
+            self.vk.modifiers(0, 0, 0, 0);
+            queue.roundtrip(state)?;
+
+            for &ch in slice {
+                if let Some(&keycode) = char_to_evdev.get(&ch) {
+                    let key_guard = KeyPressGuard::press(&self.vk, conn, keycode, self.time_ms)?;
+                    std::thread::sleep(press_dur);
+                    self.time_ms = self.time_ms.wrapping_add(press_ms);
+                    key_guard.release(self.time_ms)?;
+                    std::thread::sleep(release_dur);
+                    self.time_ms = self.time_ms.wrapping_add(release_ms);
                 }
-                send_xkb_keymap(&self.vk, &keymap_str)?;
-                queue.roundtrip(state)?;
-
-                self.vk.modifiers(0, 0, 0, 0);
-                queue.roundtrip(state)?;
-                std::thread::sleep(Duration::from_millis(5));
-
-                for &ch in slice {
-                    if let Some(&keycode) = char_to_evdev.get(&ch) {
-                        let key_guard = KeyPressGuard::press(&self.vk, conn, keycode, self.time_ms)?;
-                        std::thread::sleep(press_dur);
-                        self.time_ms = self.time_ms.wrapping_add(press_ms);
-                        key_guard.release(self.time_ms)?;
-                        std::thread::sleep(release_dur);
-                        self.time_ms = self.time_ms.wrapping_add(release_ms);
-                    }
-                }
-
-                queue.roundtrip(state)?;
             }
+
+            queue.roundtrip(state)?;
         }
 
-        queue.roundtrip(state)?;
         Ok(())
     }
 }
 
 impl Drop for VirtualKeyboard {
     fn drop(&mut self) {
-        self.vk.modifiers(0, 0, 0, 0);
+        // No modifier request (a fresh keymap implies cleared modifiers, and we never set any);
+        // destroying the object also tears down its modifier state.
         self.vk.destroy();
     }
 }
 
+/// xkb_v1 keymaps are NUL-terminated text; libxkbcommon's parser reads to the first NUL byte, so
+/// omitting the trailing NUL makes cosmic-comp reject the keymap (leaving the vk with no keymap,
+/// which then trips `error 0` on the next modifiers/key request).
+fn nul_terminated(keymap: &str) -> Vec<u8> {
+    let mut bytes = keymap.as_bytes().to_vec();
+    bytes.push(0u8);
+    bytes
+}
+
 fn send_xkb_keymap(vk: &ZwpVirtualKeyboardV1, keymap: &str) -> Result<()> {
-    let bytes = keymap.as_bytes();
+    let bytes = nul_terminated(keymap);
     let path = std::env::temp_dir().join(format!("cosmic-dict-xkb-{}.map", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -225,7 +215,7 @@ fn send_xkb_keymap(vk: &ZwpVirtualKeyboardV1, keymap: &str) -> Result<()> {
         .open(&path)
         .context("Failed to create temporary XKB keymap file")?;
     let _ = std::fs::remove_file(&path);
-    file.write_all(bytes)?;
+    file.write_all(&bytes)?;
     file.flush()?;
     file.rewind()?;
 
@@ -264,8 +254,10 @@ pub fn build_unicode_xkb_keymap(chars: &[char]) -> (String, HashMap<char, u32>) 
         out.push_str(&format!("    <K{idx:03}> = {xkb_code};\n"));
     }
     out.push_str("  };\n");
-    out.push_str("  xkb_types \"(unnamed)\" { include \"complete\"; };\n");
-    out.push_str("  xkb_compatibility \"(unnamed)\" { include \"complete\"; };\n");
+    // XKB grammar: `include "complete"` inside braces takes NO trailing semicolon — a stray `;`
+    // (before the closing `}`) makes both xkbcomp and libxkbcommon reject the whole keymap.
+    out.push_str("  xkb_types \"(unnamed)\" { include \"complete\" };\n");
+    out.push_str("  xkb_compatibility \"(unnamed)\" { include \"complete\" };\n");
     out.push_str("  xkb_symbols \"(unnamed)\" {\n");
     for (idx, (_, keysym)) in entries.iter().enumerate() {
         out.push_str(&format!("    key <K{idx:03}> {{ [ {keysym} ] }};\n"));
@@ -339,7 +331,7 @@ mod tests {
         assert!(keymap.contains("xkb_keymap"));
         assert!(keymap.contains("minimum = 8;"));
         assert!(keymap.contains("maximum = 255;"));
-        assert!(keymap.contains("include \"complete\";"));
+        assert!(keymap.contains("include \"complete\" }"));
         assert!(keymap.contains("[ H ]"));
         assert!(keymap.contains("[ comma ]"));
         assert!(keymap.contains("[ exclam ]"));
@@ -354,6 +346,23 @@ mod tests {
         assert!(keymap.contains("<K000> = 191;"));
         assert!(map.values().all(|ev| SAFE_EVDEV_CODES.contains(ev)));
         assert!(map.values().all(|&ev| ev + 8 <= 255));
+    }
+
+    #[test]
+    fn xkb_keymap_nul_terminated_and_valid_grammar() {
+        let chars: Vec<char> = "Hello, world! 123".chars().collect();
+        let (keymap, map) = build_unicode_xkb_keymap(&chars);
+        assert!(!map.is_empty());
+
+        // XKB grammar: `include "complete"` inside braces carries NO trailing semicolon; a stray
+        // `;` (before the closing `}`) makes xkbcomp and libxkbcommon reject the whole keymap.
+        assert!(keymap.contains("include \"complete\" }"), "keymap:\n{keymap}");
+        assert!(!keymap.contains("include \"complete\";"), "stray semicolon in:\n{keymap}");
+
+        // The xkb_v1 payload is NUL-terminated (text bytes + 1, last byte == 0) for libxkbcommon.
+        let payload = nul_terminated(&keymap);
+        assert_eq!(payload.len(), keymap.as_bytes().len() + 1);
+        assert_eq!(*payload.last().unwrap(), 0);
     }
 
     #[test]
