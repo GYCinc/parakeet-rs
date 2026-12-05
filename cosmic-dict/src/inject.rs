@@ -11,16 +11,15 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
-/// Strictly inert/unassigned Linux evdev keycodes:
-/// - `183..=194`: `KEY_F13..=KEY_F24` (inert function keys)
-/// - `195..=199`: unassigned in `linux/input-event-codes.h`
+/// Strictly inert Linux evdev keycodes `183..=194` (`KEY_F13..=KEY_F24`).
 ///
-/// Avoids all system/hardware keys in `200..=248` (`KEY_ALL_APPLICATIONS=204`, `KEY_SUSPEND=205`,
-/// `KEY_BRIGHTNESSDOWN/UP=224/225`, `KEY_BLUETOOTH=237`, `KEY_WLAN=238`, `KEY_MICMUTE=248`) and
-/// intentionally excludes `249..=254` because XKB keycodes (`evdev + 8` = `257..=262`) exceed
-/// the `255` XKB/XWayland 8-bit keycode ceiling.
+/// Restricted to these 12 to avoid the unassigned kernel codes `195..=199`, which Chromium/Ozone
+/// drops when mapped to virtual-keyboard input. Avoids all system/hardware keys in `200..=248`
+/// (`KEY_ALL_APPLICATIONS=204`, `KEY_SUSPEND=205`, `KEY_BRIGHTNESSDOWN/UP=224/225`,
+/// `KEY_BLUETOOTH=237`, `KEY_WLAN=238`, `KEY_MICMUTE=248`) and intentionally excludes `249..=254`
+/// because XKB keycodes (`evdev + 8` = `257..=262`) exceed the `255` XKB/XWayland 8-bit ceiling.
 pub const SAFE_EVDEV_CODES: &[u32] = &[
-    183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199,
+    183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194,
 ];
 pub const MAX_BATCH_UNIQUE_CHARS: usize = SAFE_EVDEV_CODES.len();
 
@@ -65,52 +64,6 @@ pub fn split_unique_batches(chars: &[char]) -> Vec<&[char]> {
     batches
 }
 
-/// RAII guard guaranteeing every virtual key press (`1`) is paired with a release (`0`).
-struct KeyPressGuard<'a> {
-    vk: &'a ZwpVirtualKeyboardV1,
-    conn: &'a Connection,
-    keycode: u32,
-    released: bool,
-    last_time_ms: u32,
-}
-
-impl<'a> KeyPressGuard<'a> {
-    fn press(
-        vk: &'a ZwpVirtualKeyboardV1,
-        conn: &'a Connection,
-        keycode: u32,
-        time_ms: u32,
-    ) -> Result<Self> {
-        vk.key(time_ms, keycode, 1);
-        conn.flush()?;
-        Ok(Self {
-            vk,
-            conn,
-            keycode,
-            released: false,
-            last_time_ms: time_ms,
-        })
-    }
-
-    fn release(mut self, time_ms: u32) -> Result<()> {
-        self.last_time_ms = time_ms;
-        self.vk.key(time_ms, self.keycode, 0);
-        self.released = true;
-        self.conn.flush()?;
-        Ok(())
-    }
-}
-
-impl Drop for KeyPressGuard<'_> {
-    fn drop(&mut self) {
-        if !self.released {
-            self.vk
-                .key(self.last_time_ms.wrapping_add(1), self.keycode, 0);
-            let _ = self.conn.flush();
-        }
-    }
-}
-
 /// Canonical Wayland text injector bound solely to `zwp_virtual_keyboard_manager_v1` (v1).
 pub struct VirtualKeyboard {
     vk: ZwpVirtualKeyboardV1,
@@ -131,11 +84,11 @@ impl VirtualKeyboard {
         Self { vk, time_ms: 1 }
     }
 
-    /// Type UTF-8 text into the currently focused Wayland client using strictly inert/unassigned
-    /// evdev codes (`183..=199`).
+    /// Type UTF-8 text into the currently focused Wayland client using strictly inert
+    /// `KEY_F13..=KEY_F24` evdev codes (`183..=194`).
     pub fn type_text<S>(
         &mut self,
-        conn: &Connection,
+        _conn: &Connection,
         queue: &mut EventQueue<S>,
         state: &mut S,
         text: &str,
@@ -161,26 +114,29 @@ impl VirtualKeyboard {
                 continue;
             }
             send_xkb_keymap(&self.vk, &keymap_str)?;
-            queue.roundtrip(state)?;
-
-            // Wayland dispatches `keymap` strictly before the roundtrip replies, so once it returns
-            // the keymap is applied and it's safe to reset modifiers — required so a still-held
-            // Ctrl+Shift+D never makes the dictated text land as a shortcut in the focused client.
+            // Modifiers reset right after the keymap (dispatched in protocol order); the WHOLE batch
+            // is flushed by the single roundtrip at the batch end — no per-key sleeps or flushes.
             self.vk.modifiers(0, 0, 0, 0);
-            queue.roundtrip(state)?;
 
+            // Queue every press/release pair for the batch on the Wayland FIFO (instant, drop-free).
             for &ch in slice {
                 if let Some(&keycode) = char_to_evdev.get(&ch) {
-                    let key_guard = KeyPressGuard::press(&self.vk, conn, keycode, self.time_ms)?;
-                    std::thread::sleep(press_dur);
+                    self.vk.key(self.time_ms, keycode, 1);
                     self.time_ms = self.time_ms.wrapping_add(press_ms);
-                    key_guard.release(self.time_ms)?;
-                    std::thread::sleep(release_dur);
+                    self.vk.key(self.time_ms, keycode, 0);
                     self.time_ms = self.time_ms.wrapping_add(release_ms);
                 }
             }
 
+            // One roundtrip per batch flushes keymap + modifiers + all key pairs together.
             queue.roundtrip(state)?;
+
+            // Throttle only for paced typing (wpm > 0); instant mode never sleeps per key.
+            if wpm != 0 && !char_to_evdev.is_empty() {
+                let count = char_to_evdev.len() as u32;
+                std::thread::sleep(press_dur.saturating_mul(count));
+                std::thread::sleep(release_dur.saturating_mul(count));
+            }
         }
 
         Ok(())
@@ -224,7 +180,7 @@ fn send_xkb_keymap(vk: &ZwpVirtualKeyboardV1, keymap: &str) -> Result<()> {
 }
 
 /// Build an XKB v1 keymap mapping each unique character in `chars`
-/// (ASCII + Spanish/Unicode such as `áéíóúñü¿¡`) strictly to inert/unassigned evdev slots (`183..=199`).
+/// (ASCII + Spanish/Unicode such as `áéíóúñü¿¡`) strictly to inert evdev slots (`183..=194`).
 pub fn build_unicode_xkb_keymap(chars: &[char]) -> (String, HashMap<char, u32>) {
     let mut char_to_evdev = HashMap::new();
     let mut entries = Vec::new();
@@ -325,44 +281,68 @@ mod tests {
 
     #[test]
     fn xkb_keymap_handles_english_spanish_and_whitespace() {
+        // "Hola, ¡ñáéíóúü¿!\n" exceeds the 12-slot SAFE_EVDEV_CODES, so route it through
+        // `split_unique_batches` and assert across every batch.
         let chars: Vec<char> = "Hola, ¡ñáéíóúü¿!\n".chars().collect();
-        let (keymap, map) = build_unicode_xkb_keymap(&chars);
+        let batches = split_unique_batches(&chars);
+        assert!(batches.len() >= 2);
 
-        assert!(keymap.contains("xkb_keymap"));
-        assert!(keymap.contains("minimum = 8;"));
-        assert!(keymap.contains("maximum = 255;"));
-        assert!(keymap.contains("include \"complete\" }"));
-        assert!(keymap.contains("[ H ]"));
-        assert!(keymap.contains("[ comma ]"));
-        assert!(keymap.contains("[ exclam ]"));
-        assert!(keymap.contains("[ space ]"));
-        assert!(keymap.contains("[ Return ]"));
-        assert!(keymap.contains("[ U00F1 ]"));
-        assert!(keymap.contains("[ U00A1 ]"));
-        assert!(keymap.contains("[ U00BF ]"));
-        assert!(keymap.contains("[ U00E1 ]"));
+        let mut all = String::new();
+        let mut mapped = 0usize;
+        for batch in &batches {
+            let (keymap, map) = build_unicode_xkb_keymap(batch);
+            mapped += map.len();
+            all.push_str(&keymap);
+            assert!(keymap.contains("xkb_keymap"));
+            assert!(keymap.contains("minimum = 8;"));
+            assert!(keymap.contains("maximum = 255;"));
+            assert!(keymap.contains("include \"complete\" }"));
+            for &ev in map.values() {
+                assert!((183..=194).contains(&ev), "evdev {ev} out of 183..=194");
+                assert!(ev + 8 <= 255, "XKB keycode {} exceeds 255", ev + 8);
+            }
+        }
+        let unique: std::collections::HashSet<char> = chars.iter().copied().collect();
+        assert_eq!(mapped, unique.len(), "every unique char mapped across batches");
 
-        assert_eq!(map.get(&'H').copied(), Some(183));
-        assert!(keymap.contains("<K000> = 191;"));
-        assert!(map.values().all(|ev| SAFE_EVDEV_CODES.contains(ev)));
-        assert!(map.values().all(|&ev| ev + 8 <= 255));
+        for needle in [
+            "[ H ]", "[ comma ]", "[ exclam ]", "[ space ]", "[ Return ]", "[ U00F1 ]",
+            "[ U00A1 ]", "[ U00BF ]", "[ U00E1 ]",
+        ] {
+            assert!(all.contains(needle), "missing keysym {needle}");
+        }
+
+        // The first unique char 'H' lives in batches[0] and maps to the first evdev slot, 183.
+        let (_, first_map) = build_unicode_xkb_keymap(batches[0]);
+        assert_eq!(first_map.get(&'H').copied(), Some(183));
     }
 
     #[test]
     fn xkb_keymap_nul_terminated_and_valid_grammar() {
+        // "Hello, world! 123" has 13 unique chars > the 12-slot SAFE_EVDEV_CODES, so verify per batch.
         let chars: Vec<char> = "Hello, world! 123".chars().collect();
-        let (keymap, map) = build_unicode_xkb_keymap(&chars);
-        assert!(!map.is_empty());
+        let batches = split_unique_batches(&chars);
+        assert!(!batches.is_empty());
 
-        // XKB grammar: `include "complete"` inside braces carries NO trailing semicolon; a stray
-        // `;` (before the closing `}`) makes xkbcomp and libxkbcommon reject the whole keymap.
-        assert!(keymap.contains("include \"complete\" }"), "keymap:\n{keymap}");
-        assert!(!keymap.contains("include \"complete\";"), "stray semicolon in:\n{keymap}");
+        let mut seen = std::collections::HashSet::new();
+        for batch in &batches {
+            let (keymap, map) = build_unicode_xkb_keymap(batch);
+            assert!(!map.is_empty());
+            for &ev in map.values() {
+                assert!((183..=194).contains(&ev), "evdev {ev} out of 183..=194");
+            }
+            seen.extend(map.keys().copied());
 
-        // The xkb_v1 payload is NUL-terminated (text bytes + 1, last byte == 0) for libxkbcommon.
-        let payload = nul_terminated(&keymap);
-        assert_eq!(payload.len(), keymap.as_bytes().len() + 1);
-        assert_eq!(*payload.last().unwrap(), 0);
+            // XKB grammar: `include "complete"` inside braces carries NO trailing semicolon.
+            assert!(keymap.contains("include \"complete\" }"), "keymap:\n{keymap}");
+            assert!(!keymap.contains("include \"complete\";"), "stray semicolon in:\n{keymap}");
+
+            // xkb_v1 payload is NUL-terminated (text bytes + 1, last byte == 0) for libxkbcommon.
+            let payload = nul_terminated(&keymap);
+            assert_eq!(payload.len(), keymap.as_bytes().len() + 1);
+            assert_eq!(*payload.last().unwrap(), 0);
+        }
+        assert_eq!(seen.len(), 13, "all 13 unique chars mapped across batches");
     }
 
     #[test]
@@ -375,16 +355,15 @@ mod tests {
 
     #[test]
     fn batches_enforce_inert_evdev_slots_only() {
-        // 60 unique characters exceeds MAX_BATCH_UNIQUE_CHARS (17) and splits into [17, 17, 17, 9].
+        // 60 unique characters exceeds MAX_BATCH_UNIQUE_CHARS (12) and splits into five batches of 12.
         let sample: Vec<char> = ('!'..='\\').collect();
         assert_eq!(sample.len(), 60);
 
         let batches = split_unique_batches(&sample);
-        assert_eq!(batches.len(), 4);
-        assert_eq!(batches[0].len(), 17);
-        assert_eq!(batches[1].len(), 17);
-        assert_eq!(batches[2].len(), 17);
-        assert_eq!(batches[3].len(), 9);
+        assert_eq!(batches.len(), 5);
+        for (i, b) in batches.iter().enumerate() {
+            assert_eq!(b.len(), 12, "batch {i}");
+        }
 
         for batch in batches {
             let (_, map) = build_unicode_xkb_keymap(batch);
