@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "cosmic-dict"
+version = "0.1.0"
+edition = "2024"
+description = "COSMIC Wayland dictation daemon and GPU WGSL Cosmic Nebula Overlay OSD powered by parakeet-rs"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+ort-download = ["parakeet-rs/ort-defaults"]
+cuda = ["parakeet-rs/cuda"]
+
+[dependencies]
+parakeet-rs = { path = "..", default-features = false, features = ["vulkan", "cpu", "load-dynamic"] }
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+raw-window-handle = "0.6"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+anyhow = "1"
+
+[dev-dependencies]
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }

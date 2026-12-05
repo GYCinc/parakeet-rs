@@ -1,0 +1,410 @@
+use anyhow::{Context, Result};
+use std::collections::{HashMap, HashSet};
+use std::io::{Seek, Write};
+use std::os::fd::AsFd;
+use std::time::Duration;
+use wayland_client::protocol::wl_keyboard::KeymapFormat;
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+};
+
+/// Strictly inert/unassigned Linux evdev keycodes:
+/// - `183..=194`: `KEY_F13..=KEY_F24` (inert function keys)
+/// - `195..=199`: unassigned in `linux/input-event-codes.h`
+///
+/// Avoids all system/hardware keys in `200..=248` (`KEY_ALL_APPLICATIONS=204`, `KEY_SUSPEND=205`,
+/// `KEY_BRIGHTNESSDOWN/UP=224/225`, `KEY_BLUETOOTH=237`, `KEY_WLAN=238`, `KEY_MICMUTE=248`) and
+/// intentionally excludes `249..=254` because XKB keycodes (`evdev + 8` = `257..=262`) exceed
+/// the `255` XKB/XWayland 8-bit keycode ceiling.
+pub const SAFE_EVDEV_CODES: &[u32] = &[
+    183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199,
+];
+pub const MAX_BATCH_UNIQUE_CHARS: usize = SAFE_EVDEV_CODES.len();
+
+/// Convert target words-per-minute (`wpm == 0` means instant / max reliable speed)
+/// into `(key_press_duration, key_release_duration)` assuming 5 characters per word.
+pub fn wpm_to_key_timing(wpm: u32) -> (Duration, Duration) {
+    if wpm == 0 {
+        return (Duration::from_micros(1500), Duration::from_micros(1000));
+    }
+    let total_ms = ((12_000.0 / wpm as f64).round() as u64).max(2);
+    let press_ms = (total_ms / 3).clamp(1, 15);
+    let release_ms = total_ms.saturating_sub(press_ms).max(1);
+    (
+        Duration::from_millis(press_ms),
+        Duration::from_millis(release_ms),
+    )
+}
+
+/// Split `chars` into contiguous slices containing at most [`MAX_BATCH_UNIQUE_CHARS`] unique
+/// keymap-mappable characters so every slice fits cleanly within `EVDEV_MIN..=EVDEV_MAX`.
+pub fn split_unique_batches(chars: &[char]) -> Vec<&[char]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+
+    while start < chars.len() {
+        let mut end = start;
+        let mut seen = HashSet::new();
+        while end < chars.len() {
+            let ch = chars[end];
+            if ch != '\r' && char_to_xkb_keysym(ch).is_some() && !seen.contains(&ch) {
+                if seen.len() >= MAX_BATCH_UNIQUE_CHARS {
+                    break;
+                }
+                seen.insert(ch);
+            }
+            end += 1;
+        }
+        batches.push(&chars[start..end]);
+        start = end;
+    }
+
+    batches
+}
+
+/// RAII guard guaranteeing modifiers are reset to `(0, 0, 0, 0)` on entry and before/after every burst.
+struct ModifierZeroGuard<'a> {
+    vk: &'a ZwpVirtualKeyboardV1,
+    conn: &'a Connection,
+}
+
+impl<'a> ModifierZeroGuard<'a> {
+    fn enter(vk: &'a ZwpVirtualKeyboardV1, conn: &'a Connection) -> Result<Self> {
+        vk.modifiers(0, 0, 0, 0);
+        conn.flush()?;
+        Ok(Self { vk, conn })
+    }
+}
+
+impl Drop for ModifierZeroGuard<'_> {
+    fn drop(&mut self) {
+        self.vk.modifiers(0, 0, 0, 0);
+        let _ = self.conn.flush();
+    }
+}
+
+/// RAII guard guaranteeing every virtual key press (`1`) is paired with a release (`0`).
+struct KeyPressGuard<'a> {
+    vk: &'a ZwpVirtualKeyboardV1,
+    conn: &'a Connection,
+    keycode: u32,
+    released: bool,
+    last_time_ms: u32,
+}
+
+impl<'a> KeyPressGuard<'a> {
+    fn press(
+        vk: &'a ZwpVirtualKeyboardV1,
+        conn: &'a Connection,
+        keycode: u32,
+        time_ms: u32,
+    ) -> Result<Self> {
+        vk.key(time_ms, keycode, 1);
+        conn.flush()?;
+        Ok(Self {
+            vk,
+            conn,
+            keycode,
+            released: false,
+            last_time_ms: time_ms,
+        })
+    }
+
+    fn release(mut self, time_ms: u32) -> Result<()> {
+        self.last_time_ms = time_ms;
+        self.vk.key(time_ms, self.keycode, 0);
+        self.released = true;
+        self.conn.flush()?;
+        Ok(())
+    }
+}
+
+impl Drop for KeyPressGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            self.vk
+                .key(self.last_time_ms.wrapping_add(1), self.keycode, 0);
+            let _ = self.conn.flush();
+        }
+    }
+}
+
+/// Canonical Wayland text injector bound solely to `zwp_virtual_keyboard_manager_v1` (v1).
+pub struct VirtualKeyboard {
+    vk: ZwpVirtualKeyboardV1,
+    time_ms: u32,
+}
+
+impl VirtualKeyboard {
+    pub fn new<S>(
+        manager: &ZwpVirtualKeyboardManagerV1,
+        seat: &WlSeat,
+        qh: &QueueHandle<S>,
+    ) -> Self
+    where
+        S: Dispatch<ZwpVirtualKeyboardV1, ()> + 'static,
+    {
+        debug_assert_eq!(ZwpVirtualKeyboardManagerV1::interface().version, 1);
+        let vk = manager.create_virtual_keyboard(seat, qh, ());
+        Self { vk, time_ms: 1 }
+    }
+
+    /// Type UTF-8 text into the currently focused Wayland client using strictly inert/unassigned
+    /// evdev codes (`183..=199`).
+    pub fn type_text<S>(
+        &mut self,
+        conn: &Connection,
+        queue: &mut EventQueue<S>,
+        state: &mut S,
+        text: &str,
+        wpm: u32,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+
+        let (press_dur, release_dur) = wpm_to_key_timing(wpm);
+        let press_ms = press_dur.as_millis().max(1) as u32;
+        let release_ms = release_dur.as_millis().max(1) as u32;
+        let chars: Vec<char> = text.chars().collect();
+
+        {
+            let _mod_guard = ModifierZeroGuard::enter(&self.vk, conn)?;
+            queue.roundtrip(state)?;
+
+            for slice in split_unique_batches(&chars) {
+                let (keymap_str, char_to_evdev) = build_unicode_xkb_keymap(slice);
+                if char_to_evdev.is_empty() {
+                    continue;
+                }
+                send_xkb_keymap(&self.vk, &keymap_str)?;
+                queue.roundtrip(state)?;
+
+                self.vk.modifiers(0, 0, 0, 0);
+                queue.roundtrip(state)?;
+                std::thread::sleep(Duration::from_millis(5));
+
+                for &ch in slice {
+                    if let Some(&keycode) = char_to_evdev.get(&ch) {
+                        let key_guard = KeyPressGuard::press(&self.vk, conn, keycode, self.time_ms)?;
+                        std::thread::sleep(press_dur);
+                        self.time_ms = self.time_ms.wrapping_add(press_ms);
+                        key_guard.release(self.time_ms)?;
+                        std::thread::sleep(release_dur);
+                        self.time_ms = self.time_ms.wrapping_add(release_ms);
+                    }
+                }
+
+                queue.roundtrip(state)?;
+            }
+        }
+
+        queue.roundtrip(state)?;
+        Ok(())
+    }
+}
+
+impl Drop for VirtualKeyboard {
+    fn drop(&mut self) {
+        self.vk.modifiers(0, 0, 0, 0);
+        self.vk.destroy();
+    }
+}
+
+fn send_xkb_keymap(vk: &ZwpVirtualKeyboardV1, keymap: &str) -> Result<()> {
+    let bytes = keymap.as_bytes();
+    let path = std::env::temp_dir().join(format!("cosmic-dict-xkb-{}.map", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .context("Failed to create temporary XKB keymap file")?;
+    let _ = std::fs::remove_file(&path);
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.rewind()?;
+
+    vk.keymap(KeymapFormat::XkbV1.into(), file.as_fd(), bytes.len() as u32);
+    Ok(())
+}
+
+/// Build an XKB v1 keymap mapping each unique character in `chars`
+/// (ASCII + Spanish/Unicode such as `áéíóúñü¿¡`) strictly to inert/unassigned evdev slots (`183..=199`).
+pub fn build_unicode_xkb_keymap(chars: &[char]) -> (String, HashMap<char, u32>) {
+    let mut char_to_evdev = HashMap::new();
+    let mut entries = Vec::new();
+    let mut slot_idx = 0usize;
+
+    for &ch in chars {
+        if ch == '\r' || char_to_evdev.contains_key(&ch) {
+            continue;
+        }
+        let Some(keysym) = char_to_xkb_keysym(ch) else {
+            continue;
+        };
+        let evdev = *SAFE_EVDEV_CODES
+            .get(slot_idx)
+            .expect("batch exceeded MAX_BATCH_UNIQUE_CHARS");
+        slot_idx += 1;
+        char_to_evdev.insert(ch, evdev);
+        // XKB keycodes are evdev keycode + 8 (191..=207, strictly <= 255).
+        entries.push((evdev + 8, keysym));
+    }
+
+    let mut out = String::new();
+    out.push_str("xkb_keymap {\n");
+    out.push_str("  xkb_keycodes \"(unnamed)\" {\n");
+    out.push_str("    minimum = 8;\n    maximum = 255;\n");
+    for (idx, &(xkb_code, _)) in entries.iter().enumerate() {
+        out.push_str(&format!("    <K{idx:03}> = {xkb_code};\n"));
+    }
+    out.push_str("  };\n");
+    out.push_str("  xkb_types \"(unnamed)\" { include \"complete\"; };\n");
+    out.push_str("  xkb_compatibility \"(unnamed)\" { include \"complete\"; };\n");
+    out.push_str("  xkb_symbols \"(unnamed)\" {\n");
+    for (idx, (_, keysym)) in entries.iter().enumerate() {
+        out.push_str(&format!("    key <K{idx:03}> {{ [ {keysym} ] }};\n"));
+    }
+    out.push_str("  };\n");
+    out.push_str("};\n");
+
+    (out, char_to_evdev)
+}
+
+fn char_to_xkb_keysym(ch: char) -> Option<String> {
+    let named = match ch {
+        '\n' => Some("Return"),
+        '\t' => Some("Tab"),
+        ' ' => Some("space"),
+        '!' => Some("exclam"),
+        '"' => Some("quotedbl"),
+        '#' => Some("numbersign"),
+        '$' => Some("dollar"),
+        '%' => Some("percent"),
+        '&' => Some("ampersand"),
+        '\'' => Some("apostrophe"),
+        '(' => Some("parenleft"),
+        ')' => Some("parenright"),
+        '*' => Some("asterisk"),
+        '+' => Some("plus"),
+        ',' => Some("comma"),
+        '-' => Some("minus"),
+        '.' => Some("period"),
+        '/' => Some("slash"),
+        ':' => Some("colon"),
+        ';' => Some("semicolon"),
+        '<' => Some("less"),
+        '=' => Some("equal"),
+        '>' => Some("greater"),
+        '?' => Some("question"),
+        '@' => Some("at"),
+        '[' => Some("bracketleft"),
+        '\\' => Some("backslash"),
+        ']' => Some("bracketright"),
+        '^' => Some("asciicircum"),
+        '_' => Some("underscore"),
+        '`' => Some("grave"),
+        '{' => Some("braceleft"),
+        '|' => Some("bar"),
+        '}' => Some("braceright"),
+        '~' => Some("asciitilde"),
+        _ => None,
+    };
+    if let Some(sym) = named {
+        return Some(sym.to_string());
+    }
+    if ch.is_ascii_alphanumeric() {
+        return Some(ch.to_string());
+    }
+    if ch.is_control() {
+        return None;
+    }
+    Some(format!("U{:04X}", ch as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xkb_keymap_handles_english_spanish_and_whitespace() {
+        let chars: Vec<char> = "Hola, ¡ñáéíóúü¿!\n".chars().collect();
+        let (keymap, map) = build_unicode_xkb_keymap(&chars);
+
+        assert!(keymap.contains("xkb_keymap"));
+        assert!(keymap.contains("minimum = 8;"));
+        assert!(keymap.contains("maximum = 255;"));
+        assert!(keymap.contains("include \"complete\";"));
+        assert!(keymap.contains("[ H ]"));
+        assert!(keymap.contains("[ comma ]"));
+        assert!(keymap.contains("[ exclam ]"));
+        assert!(keymap.contains("[ space ]"));
+        assert!(keymap.contains("[ Return ]"));
+        assert!(keymap.contains("[ U00F1 ]"));
+        assert!(keymap.contains("[ U00A1 ]"));
+        assert!(keymap.contains("[ U00BF ]"));
+        assert!(keymap.contains("[ U00E1 ]"));
+
+        assert_eq!(map.get(&'H').copied(), Some(183));
+        assert!(keymap.contains("<K000> = 191;"));
+        assert!(map.values().all(|ev| SAFE_EVDEV_CODES.contains(ev)));
+        assert!(map.values().all(|&ev| ev + 8 <= 255));
+    }
+
+    #[test]
+    fn xkb_keymap_deduplicates_repeated_characters() {
+        let chars: Vec<char> = "aaaaaa".chars().collect();
+        let (_, map) = build_unicode_xkb_keymap(&chars);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&'a').copied(), Some(183));
+    }
+
+    #[test]
+    fn batches_enforce_inert_evdev_slots_only() {
+        // 60 unique characters exceeds MAX_BATCH_UNIQUE_CHARS (17) and splits into [17, 17, 17, 9].
+        let sample: Vec<char> = ('!'..='\\').collect();
+        assert_eq!(sample.len(), 60);
+
+        let batches = split_unique_batches(&sample);
+        assert_eq!(batches.len(), 4);
+        assert_eq!(batches[0].len(), 17);
+        assert_eq!(batches[1].len(), 17);
+        assert_eq!(batches[2].len(), 17);
+        assert_eq!(batches[3].len(), 9);
+
+        for batch in batches {
+            let (_, map) = build_unicode_xkb_keymap(batch);
+            for &ev in map.values() {
+                assert!(SAFE_EVDEV_CODES.contains(&ev));
+                assert!(!(200..=248).contains(&ev), "evdev {ev} touches hardware/system range");
+                assert!(ev + 8 <= 255, "XKB keycode {} exceeds 255", ev + 8);
+            }
+        }
+    }
+
+    #[test]
+    fn wpm_to_key_timing_scales_correctly() {
+        assert_eq!(
+            wpm_to_key_timing(0),
+            (Duration::from_micros(1500), Duration::from_micros(1000))
+        );
+        let (p120, r120) = wpm_to_key_timing(120);
+        assert_eq!(p120 + r120, Duration::from_millis(100));
+
+        let (p60, r60) = wpm_to_key_timing(60);
+        assert_eq!(p60 + r60, Duration::from_millis(200));
+
+        let (p240, r240) = wpm_to_key_timing(240);
+        assert_eq!(p240 + r240, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn virtual_keyboard_protocol_version_is_v1() {
+        assert_eq!(ZwpVirtualKeyboardManagerV1::interface().version, 1);
+    }
+}
