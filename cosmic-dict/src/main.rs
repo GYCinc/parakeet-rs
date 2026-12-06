@@ -782,9 +782,16 @@ impl DaemonCtx {
                         }
                     }
 
+                    let inject_t0 = Instant::now();
                     match wayland.type_text(to_inject, self.wpm) {
-                        Ok(()) => {
-                            eprintln!("cosmic-dict: typed {} chars", to_inject.chars().count());
+                        Ok(keymaps) => {
+                            let inject_ms = inject_t0.elapsed().as_millis();
+                            eprintln!(
+                                "cosmic-dict: typed {} chars (inject={}ms, keymaps={})",
+                                to_inject.chars().count(),
+                                inject_ms,
+                                keymaps
+                            );
                         }
                         Err(e) => {
                             self.flash_error(&format!("Virtual keyboard error: {e}"));

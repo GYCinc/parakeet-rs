@@ -396,7 +396,7 @@ impl WaylandHost {
         }
     }
 
-    pub fn type_text(&mut self, text: &str, wpm: u32) -> anyhow::Result<()> {
+    pub fn type_text(&mut self, text: &str, wpm: u32) -> anyhow::Result<usize> {
         self.virtual_keyboard
             .type_text(&self.conn, &mut self.queue, &mut self.wl_state, text, wpm)
     }

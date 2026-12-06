@@ -64,10 +64,21 @@ pub fn split_unique_batches(chars: &[char]) -> Vec<&[char]> {
     batches
 }
 
+/// Which keymap is currently installed on the compositor for this virtual keyboard.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ActiveKeymap {
+    None,
+    Base,
+    Dynamic,
+}
+
 /// Canonical Wayland text injector bound solely to `zwp_virtual_keyboard_manager_v1` (v1).
 pub struct VirtualKeyboard {
     vk: ZwpVirtualKeyboardV1,
     time_ms: u32,
+    base_keymap: String,
+    base_table: HashMap<char, (u32, bool)>,
+    active_keymap: ActiveKeymap,
 }
 
 impl VirtualKeyboard {
@@ -81,21 +92,29 @@ impl VirtualKeyboard {
     {
         debug_assert_eq!(ZwpVirtualKeyboardManagerV1::interface().version, 1);
         let vk = manager.create_virtual_keyboard(seat, qh, ());
-        Self { vk, time_ms: 1 }
+        let (base_keymap, base_table) = build_base_xkb_keymap();
+        Self {
+            vk,
+            time_ms: 1,
+            base_keymap,
+            base_table,
+            active_keymap: ActiveKeymap::None,
+        }
     }
 
-    /// Type UTF-8 text into the currently focused Wayland client using strictly inert
-    /// `KEY_F13..=KEY_F24` evdev codes (`183..=194`).
+    /// Type UTF-8 text into the currently focused Wayland client. English/Spanish take the Fast path
+    /// through the persistent Base keymap (one upload, then zero reloads); exotic Unicode falls back
+    /// to the per-batch Dynamic keymap.
     pub fn type_text<S>(
         &mut self,
-        _conn: &Connection,
+        conn: &Connection,
         queue: &mut EventQueue<S>,
         state: &mut S,
         text: &str,
         wpm: u32,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         if text.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
 
         let (press_dur, release_dur) = wpm_to_key_timing(wpm);
@@ -103,43 +122,120 @@ impl VirtualKeyboard {
         let release_ms = release_dur.as_millis().max(1) as u32;
         let chars: Vec<char> = text.chars().collect();
 
-        // `zwp_virtual_keyboard_v1` forbids `modifiers`/`key` before a `keymap` is installed, and
-        // cosmic-comp applies the fd-backed keymap asynchronously — so an immediate `modifiers`
-        // request can still trip its `MODIFIERS_BEFORE_KEYMAP`. Because our custom keymap already maps
-        // each key directly to its final keysym, no modifier request is needed at all: we send only
-        // key -> key, preceded by a settle frame so the keymap is active before any key fires.
-        for slice in split_unique_batches(&chars) {
+        if chars.iter().all(|c| self.base_table.contains_key(c)) {
+            self.type_base(conn, queue, state, &chars, press_dur, release_dur, press_ms, release_ms, wpm)
+        } else {
+            self.type_dynamic(conn, queue, state, &chars, press_dur, release_dur, press_ms, release_ms, wpm)
+        }
+    }
+
+    /// Fast path: upload the persistent Base keymap once, then drive printable-ASCII / Spanish text
+    /// through it with only shift-modifier toggles + key events — zero keymap reloads per utterance.
+    fn type_base<S>(
+        &mut self,
+        conn: &Connection,
+        queue: &mut EventQueue<S>,
+        state: &mut S,
+        chars: &[char],
+        press_dur: Duration,
+        release_dur: Duration,
+        press_ms: u32,
+        release_ms: u32,
+        wpm: u32,
+    ) -> Result<usize> {
+        let mut keymaps_sent = 0usize;
+        if self.active_keymap != ActiveKeymap::Base {
+            send_xkb_keymap(&self.vk, &self.base_keymap)?;
+            queue.roundtrip(state)?;
+            self.active_keymap = ActiveKeymap::Base;
+            keymaps_sent = 1;
+        }
+
+        self.vk.modifiers(0, 0, 0, 0);
+        let mut shift_down = false;
+        let mut written: u64 = 0;
+
+        for &ch in chars {
+            let Some(&(evdev, shifted)) = self.base_table.get(&ch) else {
+                continue;
+            };
+            if shifted != shift_down {
+                self.vk.modifiers(if shifted { 1 } else { 0 }, 0, 0, 0);
+                shift_down = shifted;
+            }
+            self.vk.key(self.time_ms, evdev, 1);
+            self.time_ms = self.time_ms.wrapping_add(if wpm == 0 { 1 } else { press_ms });
+
+            if wpm == 0 {
+                self.vk.key(self.time_ms, evdev, 0);
+                self.time_ms = self.time_ms.wrapping_add(1);
+                written += 1;
+                // Flush the FIFO every 32 keys so 1,000+ char bursts never back up the send buffer.
+                if written % 32 == 0 {
+                    conn.flush()?;
+                }
+            } else {
+                conn.flush()?;
+                std::thread::sleep(press_dur);
+                self.vk.key(self.time_ms, evdev, 0);
+                self.time_ms = self.time_ms.wrapping_add(release_ms);
+                conn.flush()?;
+                std::thread::sleep(release_dur);
+            }
+        }
+
+        self.vk.modifiers(0, 0, 0, 0);
+        queue.roundtrip(state)?;
+        Ok(keymaps_sent)
+    }
+
+    /// Exotic-Unicode path: keep the existing per-batch keymap map (183..=194), mark the active
+    /// keymap as Dynamic so the next English/Spanish utterance cleanly reinstalls Base, and apply
+    /// the same instant-vs-paced pacing.
+    fn type_dynamic<S>(
+        &mut self,
+        conn: &Connection,
+        queue: &mut EventQueue<S>,
+        state: &mut S,
+        chars: &[char],
+        press_dur: Duration,
+        release_dur: Duration,
+        press_ms: u32,
+        release_ms: u32,
+        wpm: u32,
+    ) -> Result<usize> {
+        self.active_keymap = ActiveKeymap::Dynamic;
+        let mut keymaps_sent = 0usize;
+        for slice in split_unique_batches(chars) {
             let (keymap_str, char_to_evdev) = build_unicode_xkb_keymap(slice);
             if char_to_evdev.is_empty() {
                 continue;
             }
             send_xkb_keymap(&self.vk, &keymap_str)?;
-            // Modifiers reset right after the keymap (dispatched in protocol order); the WHOLE batch
-            // is flushed by the single roundtrip at the batch end — no per-key sleeps or flushes.
+            keymaps_sent += 1;
             self.vk.modifiers(0, 0, 0, 0);
 
-            // Queue every press/release pair for the batch on the Wayland FIFO (instant, drop-free).
             for &ch in slice {
                 if let Some(&keycode) = char_to_evdev.get(&ch) {
                     self.vk.key(self.time_ms, keycode, 1);
-                    self.time_ms = self.time_ms.wrapping_add(press_ms);
-                    self.vk.key(self.time_ms, keycode, 0);
-                    self.time_ms = self.time_ms.wrapping_add(release_ms);
+                    self.time_ms = self.time_ms.wrapping_add(if wpm == 0 { 1 } else { press_ms });
+                    if wpm == 0 {
+                        self.vk.key(self.time_ms, keycode, 0);
+                        self.time_ms = self.time_ms.wrapping_add(1);
+                    } else {
+                        conn.flush()?;
+                        std::thread::sleep(press_dur);
+                        self.vk.key(self.time_ms, keycode, 0);
+                        self.time_ms = self.time_ms.wrapping_add(release_ms);
+                        conn.flush()?;
+                        std::thread::sleep(release_dur);
+                    }
                 }
             }
 
-            // One roundtrip per batch flushes keymap + modifiers + all key pairs together.
             queue.roundtrip(state)?;
-
-            // Throttle only for paced typing (wpm > 0); instant mode never sleeps per key.
-            if wpm != 0 && !char_to_evdev.is_empty() {
-                let count = char_to_evdev.len() as u32;
-                std::thread::sleep(press_dur.saturating_mul(count));
-                std::thread::sleep(release_dur.saturating_mul(count));
-            }
         }
-
-        Ok(())
+        Ok(keymaps_sent)
     }
 }
 
@@ -275,6 +371,87 @@ fn char_to_xkb_keysym(ch: char) -> Option<String> {
     Some(format!("U{:04X}", ch as u32))
 }
 
+/// Build the single persistent US-QWERTY XKB keymap covering every printable ASCII char, `\n`,
+/// `\t`, and the 16 Spanish characters, returning a `char -> (evdev, shifted)` lookup table.
+///
+/// One keymap installs `<LFSH>` (evdev 42+8 = 50) with `modifier_map Shift { <LFSH> }`, so sending
+/// `vk.modifiers(1, 0, 0, 0)` cleanly selects Level 2 (shifted symbols / upper case).
+fn build_base_xkb_keymap() -> (String, HashMap<char, (u32, bool)>) {
+    const ASCII: &[(u32, char, char)] = &[
+        (2, '1', '!'), (3, '2', '@'), (4, '3', '#'), (5, '4', '$'), (6, '5', '%'),
+        (7, '6', '^'), (8, '7', '&'), (9, '8', '*'), (10, '9', '('), (11, '0', ')'),
+        (12, '-', '_'), (13, '=', '+'),
+        (16, 'q', 'Q'), (17, 'w', 'W'), (18, 'e', 'E'), (19, 'r', 'R'), (20, 't', 'T'),
+        (21, 'y', 'Y'), (22, 'u', 'U'), (23, 'i', 'I'), (24, 'o', 'O'), (25, 'p', 'P'),
+        (26, '[', '{'), (27, ']', '}'),
+        (30, 'a', 'A'), (31, 's', 'S'), (32, 'd', 'D'), (33, 'f', 'F'), (34, 'g', 'G'),
+        (35, 'h', 'H'), (36, 'j', 'J'), (37, 'k', 'K'), (38, 'l', 'L'),
+        (39, ';', ':'), (40, '\'', '"'), (41, '`', '~'), (43, '\\', '|'),
+        (44, 'z', 'Z'), (45, 'x', 'X'), (46, 'c', 'C'), (47, 'v', 'V'), (48, 'b', 'B'),
+        (49, 'n', 'N'), (50, 'm', 'M'), (51, ',', '<'), (52, '.', '>'), (53, '/', '?'),
+        (57, ' ', ' '),
+    ];
+    // Spanish: evdev KEY_F13..=KEY_F20 (183..=190), browser-safe, two-level [lower, upper].
+    const SPANISH: &[(u32, char, char)] = &[
+        (183, 'á', 'Á'), (184, 'é', 'É'), (185, 'í', 'Í'), (186, 'ó', 'Ó'),
+        (187, 'ú', 'Ú'), (188, 'ü', 'Ü'), (189, 'ñ', 'Ñ'), (190, '¡', '¿'),
+    ];
+
+    let keysym = |ch: char| char_to_xkb_keysym(ch).unwrap_or_else(|| ch.to_string());
+
+    let mut table: HashMap<char, (u32, bool)> = HashMap::new();
+    let mut keys: Vec<(String, u32, String, String, bool)> = Vec::new();
+
+    // Left Shift so `vk.modifiers(1, 0, 0, 0)` selects Level 2. xkb code = evdev 42 + 8 = 50.
+    keys.push(("LFSH".into(), 50u32, "Shift_L".into(), "Shift_L".into(), false));
+
+    let mut idx = 0usize;
+    for &(ev, lo, hi) in ASCII {
+        let name = format!("K{idx:03}");
+        idx += 1;
+        table.insert(lo, (ev, false));
+        if hi != lo {
+            table.insert(hi, (ev, true));
+        }
+        keys.push((name, ev + 8, keysym(lo), keysym(hi), hi != lo));
+    }
+
+    table.insert('\t', (15, false));
+    keys.push(("TAB".into(), 15u32 + 8, "Tab".into(), "Tab".into(), false));
+    table.insert('\n', (28, false));
+    keys.push(("RTRN".into(), 28u32 + 8, "Return".into(), "Return".into(), false));
+
+    for (i, &(ev, lo, hi)) in SPANISH.iter().enumerate() {
+        let name = format!("F{}", 13 + i);
+        table.insert(lo, (ev, false));
+        table.insert(hi, (ev, true));
+        keys.push((name, ev + 8, keysym(lo), keysym(hi), true));
+    }
+
+    let mut out = String::from("xkb_keymap {\n");
+    out.push_str("  xkb_keycodes \"(unnamed)\" {\n    minimum = 8;\n    maximum = 255;\n");
+    for (name, code, _, _, _) in &keys {
+        out.push_str(&format!("    <{name}> = {code};\n"));
+    }
+    out.push_str("  };\n");
+    out.push_str("  xkb_types \"(unnamed)\" { include \"complete\" };\n");
+    out.push_str("  xkb_compatibility \"(unnamed)\" { include \"complete\" };\n");
+    out.push_str("  xkb_symbols \"(unnamed)\" {\n");
+    for (name, _, lo, hi, two) in &keys {
+        if *two {
+            out.push_str(&format!(
+                "    key <{name}> {{ type = \"TWO_LEVEL\", [ {lo}, {hi} ] }};\n"
+            ));
+        } else {
+            out.push_str(&format!("    key <{name}> {{ [ {lo} ] }};\n"));
+        }
+    }
+    out.push_str("    modifier_map Shift { <LFSH> };\n");
+    out.push_str("  };\n};\n");
+
+    (out, table)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +571,57 @@ mod tests {
     #[test]
     fn virtual_keyboard_protocol_version_is_v1() {
         assert_eq!(ZwpVirtualKeyboardManagerV1::interface().version, 1);
+    }
+
+    #[test]
+    fn base_table_covers_all_printables_and_spanish() {
+        let (_, table) = build_base_xkb_keymap();
+
+        for b in 0x20u32..=0x7E {
+            let ch = char::from_u32(b).unwrap();
+            assert!(table.contains_key(&ch), "missing printable {ch:?}");
+        }
+        for ch in ['\n', '\t'] {
+            assert!(table.contains_key(&ch), "missing {ch:?}");
+        }
+        for ch in ['á', 'Á', 'é', 'É', 'í', 'Í', 'ó', 'Ó', 'ú', 'Ú', 'ü', 'Ü', 'ñ', 'Ñ', '¡', '¿'] {
+            assert!(table.contains_key(&ch), "missing Spanish {ch:?}");
+        }
+
+        // Valid evdev codes and no same-(evdev, shifted) assignment by two different characters.
+        let mut seen: std::collections::HashMap<(u32, bool), char> = std::collections::HashMap::new();
+        for (&ch, &(ev, shifted)) in &table {
+            assert!(ev + 8 <= 255, "{ch:?} evdev {ev} + 8 > 255");
+            let pair = (ev, shifted);
+            assert!(
+                !seen.contains_key(&pair),
+                "ambiguous {pair:?} mapped by both {} and {ch:?}",
+                seen.get(&pair).copied().unwrap_or('?')
+            );
+            seen.insert(pair, ch);
+        }
+    }
+
+    #[test]
+    fn base_keymap_grammar_nul_and_modifier_map() {
+        let (keymap, _) = build_base_xkb_keymap();
+        assert!(keymap.contains("include \"complete\" }"), "keymap:\n{keymap}");
+        assert!(!keymap.contains("include \"complete\";"), "stray semicolon:\n{keymap}");
+        assert!(keymap.contains("modifier_map Shift { <LFSH> };"), "no modifier_map:\n{keymap}");
+        assert!(keymap.contains("<LFSH> = 50;"), "LFSH missing/wrong:\n{keymap}");
+
+        let payload = nul_terminated(&keymap);
+        assert_eq!(payload.len(), keymap.as_bytes().len() + 1);
+        assert_eq!(*payload.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn dump_base_keymap_for_xkbcomp_validation() {
+        // Writes /tmp/base_test.xkb only when DUMP_BASE_XKB=1 is set (manual xkbcomp gate).
+        if std::env::var("DUMP_BASE_XKB").as_deref() != Ok("1") {
+            return;
+        }
+        let (keymap, _) = build_base_xkb_keymap();
+        std::fs::write("/tmp/base_test.xkb", &keymap).expect("write /tmp/base_test.xkb");
     }
 }
