@@ -2,10 +2,11 @@ mod asr;
 mod audio;
 mod inject;
 mod ipc;
+mod history;
 mod osd;
 mod theme;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -98,6 +99,14 @@ enum Subcommands {
         /// OSD fade-out duration in milliseconds (30..=2000).
         #[arg(long, default_value_t = 290, value_parser = clap::value_parser!(u32).range(30..=2000))]
         fade_out_ms: u32,
+
+        /// Path to the RAM-backed history JSONL (default: $XDG_RUNTIME_DIR/cosmic-dict/history.jsonl).
+        #[arg(long, value_name = "PATH")]
+        history: Option<PathBuf>,
+
+        /// Disable transcript history recording.
+        #[arg(long)]
+        no_history: bool,
     },
     /// Toggle recording on/off (ideal for COSMIC Settings -> Custom Shortcuts).
     Toggle,
@@ -118,6 +127,16 @@ enum Subcommands {
     Status,
     /// Stop the running daemon cleanly.
     Quit,
+    /// Print the last saved transcript (history JSONL line).
+    Last {
+        #[arg(long, value_name = "PATH")]
+        history: Option<PathBuf>,
+    },
+    /// Delete the transcript history file.
+    WipeHistory {
+        #[arg(long, value_name = "PATH")]
+        history: Option<PathBuf>,
+    },
 }
 
 enum AsrWork {
@@ -385,6 +404,8 @@ struct DaemonArgs {
     osd_scale: u32,
     fade_in_ms: u32,
     fade_out_ms: u32,
+    history: Option<PathBuf>,
+    no_history: bool,
     socket: PathBuf,
 }
 
@@ -409,6 +430,8 @@ fn main() -> Result<()> {
             osd_scale,
             fade_in_ms,
             fade_out_ms,
+            history,
+            no_history,
         } => {
             let model = match (engine, model) {
                 (EngineKind::Mock, m) => m,
@@ -432,6 +455,8 @@ fn main() -> Result<()> {
                 osd_scale,
                 fade_in_ms,
                 fade_out_ms,
+                history,
+                no_history,
                 socket,
             };
             run_daemon(args)
@@ -444,6 +469,33 @@ fn main() -> Result<()> {
         Subcommands::Wpm { wpm } => send_cli_cmd(&socket, IpcCommand::SetWpm(wpm), cli.json),
         Subcommands::Status => send_cli_cmd(&socket, IpcCommand::Status, cli.json),
         Subcommands::Quit => send_cli_cmd(&socket, IpcCommand::Quit, cli.json),
+        Subcommands::Last { history } => {
+            let path = match history {
+                Some(p) => p,
+                None => history::default_history_path()?,
+            };
+            let h = history::History::new(path);
+            let printed = if cli.json {
+                h.last_raw()?
+            } else {
+                h.last_text()?
+            };
+            match printed {
+                Some(line) => println!("{line}"),
+                // Nothing on stdout so `cosmic-dict last | wl-copy` copies nothing, not a banner.
+                None => return Err(anyhow!("no history recorded")),
+            }
+            Ok(())
+        }
+        Subcommands::WipeHistory { history } => {
+            let path = match history {
+                Some(p) => p,
+                None => history::default_history_path()?,
+            };
+            history::History::new(path).wipe()?;
+            println!("history wiped");
+            Ok(())
+        }
     }
 }
 
@@ -476,6 +528,7 @@ struct DaemonCtx {
     lang: String,
     inject_delay_ms: u64,
     wpm: u32,
+    history: Option<history::History>,
     running: bool,
 }
 
@@ -769,6 +822,16 @@ impl DaemonCtx {
                     if trimmed.is_empty() {
                         continue;
                     }
+                    // Slice 1C: always-save history, written before injection, no silent fallbacks.
+                    if let Some(hist) = &self.history {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        if let Err(e) = hist.append(ts, trimmed) {
+                            eprintln!("cosmic-dict: history write failed: {e:#}");
+                        }
+                    }
                     let to_inject = if self.mode == DictationMode::Live && emitted_live {
                         text.as_str()
                     } else {
@@ -842,6 +905,17 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     let signal_fd = SignalFd::new()?;
     audio::verify_available()?;
     let (initial_palette, mut theme_watcher) = resolve_palette_source(&args)?;
+    let history = if args.no_history {
+        None
+    } else {
+        let path = match args.history.clone() {
+            Some(p) => p,
+            None => history::default_history_path()?,
+        };
+        let h = history::History::new(path);
+        h.open_checked()?; // fail loud at boot if the history store is unwritable
+        Some(h)
+    };
     let dims = osd::OsdDimensions::from_scale(args.osd_scale);
     let mut wayland = WaylandHost::connect(args.anchor, dims, args.fade_in_ms, args.fade_out_ms)?;
     wayland.set_palette(initial_palette);
@@ -861,6 +935,7 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         lang: args.lang,
         inject_delay_ms: args.inject_delay_ms,
         wpm: args.wpm,
+        history,
         running: true,
     };
 
@@ -1054,6 +1129,8 @@ mod tests {
             osd_scale: 100,
             fade_in_ms: 190,
             fade_out_ms: 290,
+            history: None,
+            no_history: false,
             socket: PathBuf::from("/tmp/cosmic-dict-unused.sock"),
         };
         assert!(resolve_palette_source(&args).is_err());
@@ -1067,6 +1144,7 @@ mod tests {
             lang: "auto".into(),
             inject_delay_ms: 0,
             wpm: 0,
+            history: None,
             running: true,
         };
 
