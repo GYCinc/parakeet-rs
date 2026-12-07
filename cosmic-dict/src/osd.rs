@@ -15,6 +15,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 use wayland_client::backend::{ReadEventsGuard, WaylandError};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::WlRegistry;
@@ -329,6 +330,7 @@ impl WaylandHost {
             configured: false,
             closed: false,
             pending_serial: None,
+            frame_callback_pending: false,
         };
         queue
             .roundtrip(&mut wl_state)
@@ -436,10 +438,12 @@ impl WaylandHost {
         }
 
         if let OverlayState::Mapped(ref mut ov) = self.overlay {
+            let qh = self.queue.handle();
             ov.present(
                 &self.conn,
                 &mut self.queue,
                 &mut self.wl_state,
+                &qh,
                 &mut self.gpu,
                 &self.anim,
             )?;
@@ -454,6 +458,7 @@ impl WaylandHost {
     fn unmap_overlay(&mut self) {
         if !matches!(self.overlay, OverlayState::Unmapped) {
             self.overlay = OverlayState::Unmapped;
+            self.wl_state.frame_callback_pending = false;
             let _ = self.flush();
             let _ = self.queue.roundtrip(&mut self.wl_state);
         }
@@ -671,20 +676,20 @@ impl GpuRenderer {
         let mut config = wgpu_surface
             .get_default_config(&self.adapter, dims.phys_w, dims.phys_h)
             .ok_or_else(|| anyhow::anyhow!("failed to get default surface configuration"))?;
+        // Lock vblank-synced presentation and a single in-flight frame.
         config.present_mode = wgpu::PresentMode::Fifo;
-        config.alpha_mode = if caps
+        config.desired_maximum_frame_latency = 1;
+        // Premultiplied alpha is required for this overlay; fail loud at boot if unsupported.
+        if caps
             .alpha_modes
             .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
         {
-            wgpu::CompositeAlphaMode::PreMultiplied
-        } else if caps
-            .alpha_modes
-            .contains(&wgpu::CompositeAlphaMode::Inherit)
-        {
-            wgpu::CompositeAlphaMode::Inherit
+            config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
         } else {
-            wgpu::CompositeAlphaMode::Auto
-        };
+            anyhow::bail!(
+                "OSD surface does not support CompositeAlphaMode::PreMultiplied (required for correct Wayland overlay compositing)"
+            );
+        }
 
         self.ensure_pipeline(config.format);
         wgpu_surface.configure(&self.device, &config);
@@ -757,6 +762,8 @@ struct WaylandState {
     configured: bool,
     closed: bool,
     pending_serial: Option<u32>,
+    /// Non-zero while a `wl_surface.frame` callback is in flight; blocks the next present.
+    frame_callback_pending: bool,
 }
 
 impl ClickThroughOverlay {
@@ -775,6 +782,7 @@ impl ClickThroughOverlay {
         state.configured = false;
         state.closed = false;
         state.pending_serial = None;
+        state.frame_callback_pending = false;
 
         let surface = compositor.create_surface(qh, ());
         surface.set_buffer_scale(BUFFER_SCALE);
@@ -844,6 +852,7 @@ impl ClickThroughOverlay {
         conn: &Connection,
         queue: &mut EventQueue<WaylandState>,
         state: &mut WaylandState,
+        qh: &QueueHandle<WaylandState>,
         gpu: &mut GpuRenderer,
         anim: &NebulaAnim,
     ) -> anyhow::Result<()> {
@@ -851,6 +860,15 @@ impl ClickThroughOverlay {
         if let Some(serial) = state.pending_serial.take() {
             self.surfaces.layer_surface.ack_configure(serial);
         }
+
+        // Pace strictly to `wl_surface.frame`: never present a second frame while a callback is
+        // in flight — the Done event clears `frame_callback_pending` in `Dispatch<WlCallback>`.
+        if state.frame_callback_pending {
+            return Ok(());
+        }
+        // Request the next frame callback before presenting, then produce the frame.
+        self.surfaces.surface.frame(qh, ());
+        state.frame_callback_pending = true;
 
         let resolution = [self.surface_config.width as f32, self.surface_config.height as f32];
         gpu.render_frame(&self.wgpu_surface, &self.surface_config, &anim.uniforms(resolution))?;
@@ -887,6 +905,22 @@ impl Dispatch<WlCompositor, ()> for WaylandState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<WlCallback, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlCallback,
+        event: <WlCallback as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            // The compositor has presented the previous frame; we may present again.
+            state.frame_callback_pending = false;
+        }
     }
 }
 
