@@ -35,6 +35,8 @@ pub enum Command {
     SetMode(DictationMode),
     SetWpm(u32),
     Status,
+    /// Type the latest history entry into the focused window (fails loud when history is empty).
+    TypeLast,
     Quit,
 }
 
@@ -266,6 +268,35 @@ mod tests {
             }
             Response::Err { error } => panic!("unexpected error: {error}"),
         }
+
+        drop(guard);
+        assert!(!sock.exists(), "SocketGuard Drop must unlink socket");
+        let _ = std::fs::remove_file(&lock);
+    }
+
+    #[test]
+    fn type_last_ipc_parses_as_tag_only_verb() {
+        // Wire form: a tag-only JSON object, exactly like Toggle/Status (no "arg" key).
+        let wire = serde_json::to_string(&Command::TypeLast).unwrap();
+        assert_eq!(wire, r#"{"cmd":"type_last"}"#);
+        assert_eq!(serde_json::from_str::<Command>(&wire).unwrap(), Command::TypeLast);
+        // The daemon's line reader trims, but a trailing newline must never break parsing.
+        assert_eq!(
+            serde_json::from_str::<Command>("{\"cmd\":\"type_last\"}\n").unwrap(),
+            Command::TypeLast
+        );
+
+        // Full socket roundtrip through the real send_command path.
+        let sock = temp_sock("typelast");
+        let lock = lock_path_for(&sock);
+        let guard = SocketGuard::bind(&sock, false).unwrap();
+        let sock_clone = sock.clone();
+        let client =
+            std::thread::spawn(move || send_command(&sock_clone, &Command::TypeLast).unwrap());
+
+        let cmd = serve_one(&guard, "typing last transcript");
+        assert_eq!(cmd, Command::TypeLast);
+        client.join().unwrap();
 
         drop(guard);
         assert!(!sock.exists(), "SocketGuard Drop must unlink socket");

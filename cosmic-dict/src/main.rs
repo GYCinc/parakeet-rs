@@ -125,6 +125,8 @@ enum Subcommands {
     Wpm { wpm: u32 },
     /// Query current daemon status.
     Status,
+    /// Type the last saved transcript into the focused window (fails loud if history is empty).
+    TypeLast,
     /// Stop the running daemon cleanly.
     Quit,
     /// Print the last saved transcript (history JSONL line).
@@ -468,6 +470,7 @@ fn main() -> Result<()> {
         Subcommands::Lang { lang } => send_cli_cmd(&socket, IpcCommand::SetLang(lang), cli.json),
         Subcommands::Wpm { wpm } => send_cli_cmd(&socket, IpcCommand::SetWpm(wpm), cli.json),
         Subcommands::Status => send_cli_cmd(&socket, IpcCommand::Status, cli.json),
+        Subcommands::TypeLast => send_cli_cmd(&socket, IpcCommand::TypeLast, cli.json),
         Subcommands::Quit => send_cli_cmd(&socket, IpcCommand::Quit, cli.json),
         Subcommands::Last { history } => {
             let path = match history {
@@ -522,6 +525,15 @@ fn send_cli_cmd(socket: &PathBuf, cmd: IpcCommand, json_out: bool) -> Result<()>
     Ok(())
 }
 
+/// A `type-last` injection waiting for its modifier-release delay (`inject_delay_ms`) to elapse.
+///
+/// Scheduled from the IPC handler so the reply is sent immediately; the main loop performs the
+/// actual `type_text` once `due` passes, after the shortcut's modifiers have been released.
+struct PendingInject {
+    text: String,
+    due: Instant,
+}
+
 struct DaemonCtx {
     session: SessionState,
     mode: DictationMode,
@@ -529,6 +541,7 @@ struct DaemonCtx {
     inject_delay_ms: u64,
     wpm: u32,
     history: Option<history::History>,
+    pending_inject: Option<PendingInject>,
     running: bool,
 }
 
@@ -624,6 +637,19 @@ impl DaemonCtx {
     fn handle_ipc_command(&mut self, cmd: IpcCommand, worker: &AsrWorker) -> IpcResponse {
         match cmd {
             IpcCommand::Status => self.response_ok("ok"),
+            IpcCommand::TypeLast => match self.last_transcript_for_typing() {
+                Ok(text) => {
+                    let chars = text.chars().count();
+                    self.pending_inject = Some(PendingInject {
+                        text,
+                        due: Instant::now() + Duration::from_millis(self.inject_delay_ms),
+                    });
+                    self.response_ok(format!("typing last transcript ({chars} chars)"))
+                }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
+            },
             IpcCommand::Quit => {
                 self.running = false;
                 self.response_ok("shutting down")
@@ -690,6 +716,55 @@ impl DaemonCtx {
                     error: format!("cannot stop while state is {}", self.session.as_str()),
                 },
             },
+        }
+    }
+
+    /// Text for `TypeLast`: the latest history entry, or a loud error that also flashes the OSD.
+    fn last_transcript_for_typing(&mut self) -> Result<String> {
+        let Some(hist) = self.history.as_ref() else {
+            let msg = "history is disabled (--no-history); nothing to type";
+            self.flash_error(msg);
+            return Err(anyhow!(msg));
+        };
+        match hist.last_text() {
+            Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
+            Ok(_) => {
+                let msg = "no history recorded";
+                self.flash_error(msg);
+                Err(anyhow!(msg))
+            }
+            Err(e) => {
+                let msg = format!("history read failed: {e:#}");
+                self.flash_error(&msg);
+                Err(anyhow!(msg))
+            }
+        }
+    }
+
+    /// Inject a pending `type-last` transcript once its modifier-release delay has elapsed.
+    /// Runs on the main loop so the IPC reply is immediate and the CLI never blocks on typing.
+    fn run_pending_inject(&mut self, wayland: &mut WaylandHost) {
+        let Some(pending) = self.pending_inject.take() else {
+            return;
+        };
+        if Instant::now() < pending.due {
+            self.pending_inject = Some(pending); // not due yet — retry on the next tick
+            return;
+        }
+        let inject_t0 = Instant::now();
+        match wayland.type_text(&pending.text, self.wpm) {
+            Ok(keymaps) => {
+                let inject_ms = inject_t0.elapsed().as_millis();
+                eprintln!(
+                    "cosmic-dict: typed last transcript ({} chars, inject={}ms, keymaps={})",
+                    pending.text.chars().count(),
+                    inject_ms,
+                    keymaps
+                );
+            }
+            Err(e) => {
+                self.flash_error(&format!("Virtual keyboard error: {e}"));
+            }
         }
     }
 
@@ -936,6 +1011,7 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         inject_delay_ms: args.inject_delay_ms,
         wpm: args.wpm,
         history,
+        pending_inject: None,
         running: true,
     };
 
@@ -947,13 +1023,17 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         last_tick = now;
 
         daemon.expire_flash_if_due(now);
+        daemon.run_pending_inject(&mut wayland);
         if matches!(daemon.session, SessionState::Listening { .. }) {
             daemon.drain_audio_frames(&asr_worker);
         }
         wayland.step_and_render(&daemon.osd_view(), dt)?;
 
         let guard = wayland.prepare_read()?;
-        let timeout_ms = if daemon.needs_animation_tick(&wayland) {
+        // A pending `type-last` injection must not let poll() sleep forever while idle and unmapped.
+        let timeout_ms = if daemon.needs_animation_tick(&wayland)
+            || daemon.pending_inject.is_some()
+        {
             16
         } else {
             -1
@@ -1145,6 +1225,7 @@ mod tests {
             inject_delay_ms: 0,
             wpm: 0,
             history: None,
+            pending_inject: None,
             running: true,
         };
 
@@ -1158,6 +1239,79 @@ mod tests {
         ctx.expire_flash_if_due(Instant::now() + Duration::from_secs(2));
         assert!(matches!(ctx.session, SessionState::Idle));
         assert_eq!(ctx.osd_view().visual, OsdVisualState::Idle);
+    }
+
+    fn test_ctx(history: Option<history::History>) -> DaemonCtx {
+        DaemonCtx {
+            session: SessionState::Idle,
+            mode: DictationMode::Ptt,
+            lang: "auto".into(),
+            inject_delay_ms: 0,
+            wpm: 0,
+            history,
+            pending_inject: None,
+            running: true,
+        }
+    }
+
+    #[test]
+    fn type_last_fails_loud_on_empty_or_disabled_history() {
+        let worker = AsrWorker::spawn(
+            AsrEngine::load(EngineKind::Mock, BackendKind::OrtCpu, None, "en-US", 4).unwrap(),
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("cosmic-dict-typelast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("history.jsonl");
+
+        // Store never written (file missing) → Err reply, error flash, nothing scheduled.
+        let mut ctx = test_ctx(Some(history::History::new(path.clone())));
+        let resp = ctx.handle_ipc_command(IpcCommand::TypeLast, &worker);
+        assert!(
+            matches!(resp, IpcResponse::Err { ref error } if error == "no history recorded"),
+            "{resp:?}"
+        );
+        assert_eq!(ctx.osd_view().visual, OsdVisualState::FlashError);
+        assert!(ctx.pending_inject.is_none());
+
+        // Store created but empty → same loud failure.
+        let h = history::History::new(path.clone());
+        h.open_checked().unwrap();
+        let mut ctx = test_ctx(Some(h));
+        let resp = ctx.handle_ipc_command(IpcCommand::TypeLast, &worker);
+        assert!(
+            matches!(resp, IpcResponse::Err { ref error } if error == "no history recorded"),
+            "{resp:?}"
+        );
+        assert_eq!(ctx.osd_view().visual, OsdVisualState::FlashError);
+        assert!(ctx.pending_inject.is_none());
+
+        // Daemon booted with --no-history → explicit error, nothing scheduled.
+        let mut ctx = test_ctx(None);
+        let resp = ctx.handle_ipc_command(IpcCommand::TypeLast, &worker);
+        assert!(
+            matches!(resp, IpcResponse::Err { ref error } if error.contains("history is disabled")),
+            "{resp:?}"
+        );
+        assert!(ctx.pending_inject.is_none());
+
+        // One entry → Ok reply and a pending injection carrying exactly that text.
+        let h = history::History::new(path.clone());
+        h.append(1, "hola mundo").unwrap();
+        let mut ctx = test_ctx(Some(h));
+        ctx.inject_delay_ms = 50;
+        let resp = ctx.handle_ipc_command(IpcCommand::TypeLast, &worker);
+        match resp {
+            IpcResponse::Ok { message, .. } => {
+                assert_eq!(message, "typing last transcript (10 chars)")
+            }
+            other => panic!("expected Ok reply, got {other:?}"),
+        }
+        let pending = ctx.pending_inject.as_ref().expect("pending injection scheduled");
+        assert_eq!(pending.text, "hola mundo");
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
