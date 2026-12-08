@@ -183,10 +183,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let luma = max(col.r, max(col.g, col.b));
     let alpha = clamp(max(luma * 1.12, cloud_density * 0.75) * edge_fade * u.opacity, 0.0, 1.0);
-    // Strict premultiplied-alpha bounds for Wayland CompositeAlphaMode::PreMultiplied:
-    //   - rgb and a each clamped into [0.0, 1.0], so no fragment ever emits rgb > alpha;
-    //   - output is rgb * a, so when a == 0 the rgb channels are exactly 0 (fully transparent).
-    let a = clamp(alpha, 0.0, 1.0);
-    let rgb = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(rgb * a, a);
+    // Premultiplied alpha for Wayland CompositeAlphaMode::PreMultiplied.
+    return vec4<f32>(col * alpha, alpha);
 }
