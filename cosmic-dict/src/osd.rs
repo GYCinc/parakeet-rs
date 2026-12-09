@@ -468,39 +468,58 @@ impl WaylandHost {
 
         // 1. Snapshot the previous selection (in-memory fast path when we already own it).
         let snapshot = self.snapshot_selection()?;
-        let restored = !snapshot.is_empty();
 
         // 2. Stage the transcript as our own selection (offer before set_selection).
         let staged_id = self.publish_selection(clipboard::stage_payload(text))?;
         self.wl_state.clipboard.staged_id = Some(staged_id);
         self.wl_state.clipboard.paste_served = false;
 
-        // 3. One Ctrl+V chord through the persistent base keymap.
+        // 3. Install the base keymap, then let the compositor settle the new selection so the
+        //    focused client has ingested `wl_data_device.selection` before the chord arrives.
         self.virtual_keyboard
             .ensure_base_keymap(&self.conn, &mut self.queue, &mut self.wl_state)?;
-        // Arm the guard at the chord: reads that arrive inside `send_ctrl_v`'s own roundtrip are
-        // post-chord and must count, while everything dispatched before this point (the
-        // `set_selection` roundtrip, clipboard managers) is ignored.
+        let settle = Instant::now() + clipboard::STAGE_SETTLE;
+        while Instant::now() < settle {
+            self.pump_once()?;
+        }
+
+        // 4. One Ctrl+V chord through the persistent base keymap. Arm the guard at the chord:
+        //    reads that arrive inside `send_ctrl_v`'s own roundtrip are post-chord and must count,
+        //    while everything dispatched before this point (set_selection, clipboard managers) is
+        //    ignored.
         self.wl_state.clipboard.awaiting_paste_send = true;
         self.virtual_keyboard
             .send_ctrl_v(&self.conn, &mut self.queue, &mut self.wl_state)?;
 
-        // 4. Serve the staged payload: first `send` plus a short grace for follow-up MIME reads.
+        // 5. Serve the staged payload until the client has actually read it.
         let first = Instant::now() + clipboard::FIRST_SEND_TIMEOUT;
         while Instant::now() < first && !self.wl_state.clipboard.paste_served {
             self.pump_once()?;
         }
-        let grace = Instant::now() + clipboard::SEND_GRACE;
-        while Instant::now() < grace {
-            self.pump_once()?;
+        let served = self.wl_state.clipboard.paste_served;
+        if served {
+            let grace = Instant::now() + clipboard::SEND_GRACE;
+            while Instant::now() < grace {
+                self.pump_once()?;
+            }
+        } else {
+            eprintln!(
+                "cosmic-dict: paste_served=false after {}ms; skipping clipboard restore to avoid overwriting unread transcript",
+                clipboard::FIRST_SEND_TIMEOUT.as_millis()
+            );
         }
         self.wl_state.clipboard.awaiting_paste_send = false;
 
-        // 5. Restore the snapshot (or clear when nothing was selected before).
-        if restored {
-            self.publish_selection(snapshot)?;
-        } else {
-            self.clear_selection()?;
+        // 6. Restore the snapshot only when the client consumed the staged payload. Restoring
+        //    an unread transcript would clobber the very text the paste was meant to deliver.
+        let mut restored = false;
+        if served {
+            if snapshot.is_empty() {
+                self.clear_selection()?;
+            } else {
+                self.publish_selection(snapshot)?;
+                restored = true;
+            }
         }
 
         Ok(PasteStats {

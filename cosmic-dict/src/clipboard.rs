@@ -20,10 +20,13 @@ use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1
 pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 /// Bounded read budget per MIME type while snapshotting an external selection.
 pub const SNAPSHOT_READ_TIMEOUT: Duration = Duration::from_millis(150);
+/// Let the compositor settle the newly published selection before the chord is sent, so the
+/// focused client has ingested `wl_data_device.selection` before `Ctrl+V` arrives.
+pub const STAGE_SETTLE: Duration = Duration::from_millis(35);
 /// How long we wait for the first `send` after the paste chord.
-pub const FIRST_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+pub const FIRST_SEND_TIMEOUT: Duration = Duration::from_millis(1200);
 /// Grace window for any follow-up MIME read after the first `send`.
-pub const SEND_GRACE: Duration = Duration::from_millis(40);
+pub const SEND_GRACE: Duration = Duration::from_millis(80);
 
 /// Control/metadata MIME types are never payloads.
 pub fn is_control_mime(mime: &str) -> bool {
