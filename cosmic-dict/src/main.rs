@@ -1,5 +1,7 @@
 mod asr;
 mod audio;
+mod clipboard;
+mod focus;
 mod inject;
 mod ipc;
 mod history;
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use asr::{AsrEngine, BackendKind, EngineKind};
 use audio::AudioCapture;
+use focus::DeliveryTarget;
 use ipc::{Command as IpcCommand, DictationMode, Response as IpcResponse, SocketGuard};
 use osd::{OsdAnchor, OsdView, OsdVisualState, WaylandHost};
 
@@ -600,6 +603,76 @@ impl DaemonCtx {
         };
     }
 
+    /// Brief (~350 ms) visible pulse for "saved to history, nothing focused": the `FlashError`
+    /// visual is the only non-`Idle` state `NebulaAnim::step` maps, so no shader changes are needed.
+    fn flash_saved(&mut self) {
+        self.session = SessionState::Flashing {
+            deadline: Instant::now() + Duration::from_millis(350),
+            is_error: true,
+        };
+    }
+
+    /// Slice 1D: delivery-time routing for dictation transcripts and `type-last`.
+    ///
+    /// History was already written by the caller, so skipping is lossless. Focus is synced here
+    /// (never at `start`): a roundtrip drains pending toplevel events, then the activated window's
+    /// `app_id` selects the delivery mode.
+    fn deliver(&mut self, wayland: &mut WaylandHost, text: &str, last: bool) {
+        if let Err(e) = wayland.sync_focus() {
+            self.flash_error(&format!("Wayland focus sync failed: {e}"));
+            return;
+        }
+        let app_id = wayland.focused_app_id().map(str::to_owned);
+        let target = DeliveryTarget::from_app_id(app_id.as_deref());
+        let chars = text.chars().count();
+        match target {
+            DeliveryTarget::None => {
+                eprintln!(
+                    "cosmic-dict: skipped injection ({chars} chars, target=none — saved to history)"
+                );
+                self.flash_saved();
+            }
+            DeliveryTarget::Instant => {
+                let inject_t0 = Instant::now();
+                match wayland.type_text(text, self.wpm) {
+                    Ok(keymaps) => {
+                        let inject_ms = inject_t0.elapsed().as_millis();
+                        let target_id = app_id.as_deref().unwrap_or("?");
+                        if last {
+                            eprintln!(
+                                "cosmic-dict: typed last transcript ({chars} chars, inject={inject_ms}ms, keymaps={keymaps}, target={target_id}, mode={})",
+                                target.mode()
+                            );
+                        } else {
+                            eprintln!(
+                                "cosmic-dict: typed {chars} chars (inject={inject_ms}ms, keymaps={keymaps}, target={target_id}, mode={})",
+                                target.mode()
+                            );
+                        }
+                    }
+                    Err(e) => self.flash_error(&format!("Virtual keyboard error: {e}")),
+                }
+            }
+            DeliveryTarget::Chromium => match wayland.paste_text(text) {
+                Ok(stats) => {
+                    let target_id = app_id.as_deref().unwrap_or("?");
+                    if last {
+                        eprintln!(
+                            "cosmic-dict: pasted last transcript ({} chars, paste={}ms, target={target_id}, mode=paste, clipboard_restored={})",
+                            stats.chars, stats.millis, stats.restored
+                        );
+                    } else {
+                        eprintln!(
+                            "cosmic-dict: pasted {} chars (paste={}ms, target={target_id}, mode=paste, clipboard_restored={})",
+                            stats.chars, stats.millis, stats.restored
+                        );
+                    }
+                }
+                Err(e) => self.flash_error(&format!("Clipboard paste error: {e}")),
+            },
+        }
+    }
+
     fn response_ok(&self, message: impl Into<String>) -> IpcResponse {
         IpcResponse::Ok {
             state: self.session.as_str().to_string(),
@@ -751,21 +824,8 @@ impl DaemonCtx {
             self.pending_inject = Some(pending); // not due yet — retry on the next tick
             return;
         }
-        let inject_t0 = Instant::now();
-        match wayland.type_text(&pending.text, self.wpm) {
-            Ok(keymaps) => {
-                let inject_ms = inject_t0.elapsed().as_millis();
-                eprintln!(
-                    "cosmic-dict: typed last transcript ({} chars, inject={}ms, keymaps={})",
-                    pending.text.chars().count(),
-                    inject_ms,
-                    keymaps
-                );
-            }
-            Err(e) => {
-                self.flash_error(&format!("Virtual keyboard error: {e}"));
-            }
-        }
+        // Slice 1D: route by the toplevel that is focused at delivery time.
+        self.deliver(wayland, &pending.text, true);
     }
 
     fn start_listening(&mut self, worker: &AsrWorker) -> IpcResponse {
@@ -876,6 +936,7 @@ impl DaemonCtx {
                     {
                         *emitted_live = true;
                     }
+                    // Live chunks are short incremental pieces; they keep the instant path.
                     if let Err(e) = wayland.type_text(&chunk, self.wpm) {
                         self.flash_error(&format!("Virtual keyboard error: {e}"));
                     }
@@ -920,21 +981,8 @@ impl DaemonCtx {
                         }
                     }
 
-                    let inject_t0 = Instant::now();
-                    match wayland.type_text(to_inject, self.wpm) {
-                        Ok(keymaps) => {
-                            let inject_ms = inject_t0.elapsed().as_millis();
-                            eprintln!(
-                                "cosmic-dict: typed {} chars (inject={}ms, keymaps={})",
-                                to_inject.chars().count(),
-                                inject_ms,
-                                keymaps
-                            );
-                        }
-                        Err(e) => {
-                            self.flash_error(&format!("Virtual keyboard error: {e}"));
-                        }
-                    }
+                    // Slice 1D: delivery-time routing (focus synced here, never at `start`).
+                    self.deliver(wayland, to_inject, false);
                 }
                 AsrEvent::FinalText(Err(e)) => {
                     self.flash_error(&format!("Decode error: {e}"));

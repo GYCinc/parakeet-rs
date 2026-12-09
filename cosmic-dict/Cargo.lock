@@ -1595,6 +1595,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "clap",
+ "cosmic-protocols",
  "libc",
  "naga",
  "parakeet-rs",
@@ -1602,9 +1603,23 @@ dependencies = [
  "serde",
  "serde_json",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "wgpu",
+]
+
+[[package]]
+name = "cosmic-protocols"
+version = "0.2.0"
+source = "git+https://github.com/pop-os/cosmic-protocols?rev=c0cff4db14c37ed954983158e4055aa94c7741d9#c0cff4db14c37ed954983158e4055aa94c7741d9"
+dependencies = [
+ "bitflags 2.13.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "wayland-scanner",
 ]
 
 [[package]]

@@ -1,3 +1,5 @@
+use crate::clipboard::{self, Clipboard, SourceEntry};
+use crate::focus::FocusTracker;
 use crate::inject::VirtualKeyboard;
 use crate::ipc::DictationMode;
 use anyhow::Context as _;
@@ -7,13 +9,14 @@ use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
 use std::future::Future;
-use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::pin::pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
-use wayland_client::backend::{ReadEventsGuard, WaylandError};
+use std::time::{Duration, Instant};
+use wayland_client::backend::{ObjectId, ReadEventsGuard, WaylandError};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_region::WlRegion;
@@ -21,6 +24,29 @@ use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::{
+    Event as CosmicToplevelEvent, ZcosmicToplevelHandleV1,
+};
+use cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_info_v1::{
+    Event as ToplevelInfoEvent, ZcosmicToplevelInfoV1,
+};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::{
+    Event as ToplevelHandleEvent, ExtForeignToplevelHandleV1,
+};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::{
+    Event as ToplevelListEvent, ExtForeignToplevelListV1,
+};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1 as ext_foreign_toplevel_list_v1;
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
+    self, Event as DataControlDeviceEvent, ExtDataControlDeviceV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::{
+    Event as DataControlOfferEvent, ExtDataControlOfferV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::{
+    Event as DataControlSourceEvent, ExtDataControlSourceV1,
+};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
@@ -297,8 +323,9 @@ pub struct WaylandHost {
 }
 
 impl WaylandHost {
-    /// Connect to Wayland and fail loudly if required globals (`zwlr_layer_shell_v1` v5 and
-    /// `zwp_virtual_keyboard_manager_v1` v1) are absent.
+    /// Connect to Wayland and fail loudly if any required global (`zwlr_layer_shell_v1` v5,
+    /// `zwp_virtual_keyboard_manager_v1` v1, `ext_foreign_toplevel_list_v1` v1,
+    /// `zcosmic_toplevel_info_v1` v3) is absent.
     pub fn connect(
         anchor: OsdAnchor,
         dims: OsdDimensions,
@@ -323,16 +350,41 @@ impl WaylandHost {
         let vk_manager: ZwpVirtualKeyboardManagerV1 = globals
             .bind(&qh, 1..=1, ())
             .context("Wayland compositor missing required zwp_virtual_keyboard_manager_v1 v1")?;
+        // Slice 1D: both toplevel globals are mandatory — no silent fallback to "no focus routing".
+        let toplevel_list: ExtForeignToplevelListV1 = globals
+            .bind(&qh, 1..=1, ())
+            .context("Wayland compositor missing required ext_foreign_toplevel_list_v1 v1")?;
+        let toplevel_info: ZcosmicToplevelInfoV1 = globals
+            .bind(&qh, 3..=3, ())
+            .context("Wayland compositor missing required zcosmic_toplevel_info_v1 v3")?;
+        // Slice 1D-C: in-process clipboard control for atomic Chromium pastes — no wl-copy.
+        let data_control: ExtDataControlManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .context("Wayland compositor missing required ext_data_control_manager_v1 v1")?;
+        let data_control_device = data_control.get_data_device(&seat, &qh, ());
 
         let virtual_keyboard = VirtualKeyboard::new(&vk_manager, &seat, &qh);
         let mut wl_state = WaylandState {
             configured: false,
             closed: false,
+            toplevel_list_finished: false,
+            data_control_finished: false,
             pending_serial: None,
+            focus: FocusTracker::new(toplevel_list, toplevel_info),
+            clipboard: Clipboard::new(data_control, data_control_device),
         };
         queue
             .roundtrip(&mut wl_state)
             .context("Initial Wayland roundtrip failed")?;
+        // Boot sync #2: the first roundtrip delivered the initial `toplevel` handles and sent
+        // `get_cosmic_toplevel`; this one receives their initial `state` + `done`.
+        queue
+            .roundtrip(&mut wl_state)
+            .context("Initial toplevel focus sync failed")?;
+        eprintln!(
+            "cosmic-dict: focus tracker ready ({} toplevels)",
+            wl_state.focus.tracked()
+        );
 
         let gpu = GpuRenderer::new().context("Failed to initialize the OSD GPU renderer")?;
 
@@ -380,6 +432,12 @@ impl WaylandHost {
 
     pub fn dispatch_pending(&mut self) -> anyhow::Result<()> {
         self.queue.dispatch_pending(&mut self.wl_state)?;
+        if self.wl_state.toplevel_list_finished {
+            anyhow::bail!("ext_foreign_toplevel_list_v1 finished; focus routing unavailable");
+        }
+        if self.wl_state.data_control_finished {
+            anyhow::bail!("ext_data_control_device_v1 finished; clipboard paste unavailable");
+        }
         if self.wl_state.closed {
             self.unmap_overlay();
         }
@@ -399,6 +457,235 @@ impl WaylandHost {
     pub fn type_text(&mut self, text: &str, wpm: u32) -> anyhow::Result<usize> {
         self.virtual_keyboard
             .type_text(&self.conn, &mut self.queue, &mut self.wl_state, text, wpm)
+    }
+
+    /// In-process `ext_data_control_v1` paste: snapshot -> stage our text -> Ctrl+V -> restore.
+    ///
+    /// Runs entirely on the poll thread; no subprocesses, no extra threads.
+    pub fn paste_text(&mut self, text: &str) -> anyhow::Result<PasteStats> {
+        let started = Instant::now();
+        let chars = text.chars().count();
+
+        // 1. Snapshot the previous selection (in-memory fast path when we already own it).
+        let snapshot = self.snapshot_selection()?;
+        let restored = !snapshot.is_empty();
+
+        // 2. Stage the transcript as our own selection (offer before set_selection).
+        let staged_id = self.publish_selection(clipboard::stage_payload(text))?;
+        self.wl_state.clipboard.staged_id = Some(staged_id);
+        self.wl_state.clipboard.paste_served = false;
+
+        // 3. One Ctrl+V chord through the persistent base keymap.
+        self.virtual_keyboard
+            .ensure_base_keymap(&self.conn, &mut self.queue, &mut self.wl_state)?;
+        // Arm the guard at the chord: reads that arrive inside `send_ctrl_v`'s own roundtrip are
+        // post-chord and must count, while everything dispatched before this point (the
+        // `set_selection` roundtrip, clipboard managers) is ignored.
+        self.wl_state.clipboard.awaiting_paste_send = true;
+        self.virtual_keyboard
+            .send_ctrl_v(&self.conn, &mut self.queue, &mut self.wl_state)?;
+
+        // 4. Serve the staged payload: first `send` plus a short grace for follow-up MIME reads.
+        let first = Instant::now() + clipboard::FIRST_SEND_TIMEOUT;
+        while Instant::now() < first && !self.wl_state.clipboard.paste_served {
+            self.pump_once()?;
+        }
+        let grace = Instant::now() + clipboard::SEND_GRACE;
+        while Instant::now() < grace {
+            self.pump_once()?;
+        }
+        self.wl_state.clipboard.awaiting_paste_send = false;
+
+        // 5. Restore the snapshot (or clear when nothing was selected before).
+        if restored {
+            self.publish_selection(snapshot)?;
+        } else {
+            self.clear_selection()?;
+        }
+
+        Ok(PasteStats {
+            chars,
+            millis: started.elapsed().as_millis(),
+            restored,
+        })
+    }
+
+    /// One non-blocking poll-loop iteration used while a paste is in flight.
+    fn pump_once(&mut self) -> anyhow::Result<()> {
+        self.queue.dispatch_pending(&mut self.wl_state)?;
+        self.flush()?;
+        if let Some(guard) = self.queue.prepare_read() {
+            let mut pfd = [libc::pollfd {
+                fd: self.conn.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            // SAFETY: one valid pollfd; 10 ms keeps the serve loop responsive.
+            let rc = unsafe { libc::poll(pfd.as_mut_ptr(), 1, 10) };
+            if rc > 0 && (pfd[0].revents & libc::POLLIN) != 0 {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    /// Read the current selection's payloads into memory.
+    fn snapshot_selection(&mut self) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+        // Self-owned fast path is authoritative: when we hold the selection, the payload is
+        // already in memory — `receive()`-ing from ourselves would deadlock this single thread.
+        if let Some(payload) = self.wl_state.clipboard.owned_payload() {
+            return Ok(payload.to_vec());
+        }
+        let offer = self
+            .wl_state
+            .clipboard
+            .selection_offer
+            .clone()
+            .expect("selection offer checked above");
+        let mimes = self.wl_state.clipboard.selection_mimes.clone();
+
+        let mut out = Vec::new();
+        for mime in mimes {
+            if !clipboard::snapshot_mime_allowed(&mime, 0) {
+                continue; // control / metadata types are never payloads
+            }
+            match self.read_offer(&offer, &mime) {
+                Ok(Some(bytes)) => {
+                    if !clipboard::snapshot_mime_allowed(&mime, bytes.len()) {
+                        eprintln!(
+                            "cosmic-dict: skipped oversized clipboard payload {mime} ({} bytes)",
+                            bytes.len()
+                        );
+                        continue;
+                    }
+                    out.push((mime, bytes));
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("cosmic-dict: clipboard snapshot {mime} failed: {e:#}"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Bounded, non-blocking read of one MIME payload from an external offer.
+    fn read_offer(
+        &mut self,
+        offer: &ExtDataControlOfferV1,
+        mime: &str,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut fds = [0i32; 2];
+        // SAFETY: two-element fd array; O_NONBLOCK keeps the poll loop responsive.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("pipe2 for clipboard read");
+        }
+        // SAFETY: both fds are freshly created and owned here.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        offer.receive(mime.to_string(), write_fd.as_fd());
+        drop(write_fd); // our copy must close, otherwise EOF never arrives
+        self.conn.flush()?;
+
+        let raw = read_fd.as_raw_fd();
+        let deadline = Instant::now() + clipboard::SNAPSHOT_READ_TIMEOUT;
+        let mut out = Vec::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let mut pfd = [libc::pollfd {
+                fd: raw,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            let ms = (deadline - now).as_millis().min(150).max(1) as i32;
+            // SAFETY: one valid pollfd for the bounded wait.
+            let rc = unsafe { libc::poll(pfd.as_mut_ptr(), 1, ms) };
+            if rc <= 0 {
+                continue;
+            }
+            let mut buf = [0u8; 8192];
+            // SAFETY: buffer is valid for `buf.len()` bytes.
+            let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                out.extend_from_slice(&buf[..n as usize]);
+                if out.len() > clipboard::MAX_SNAPSHOT_BYTES {
+                    return Ok(Some(out)); // caller logs and drops it
+                }
+            } else if n == 0 {
+                break; // EOF
+            } else {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    #[allow(unreachable_patterns)] // EAGAIN == EWOULDBLOCK on Linux
+                    Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK) => {}
+                    _ => break,
+                }
+            }
+        }
+        Ok((!out.is_empty()).then_some(out))
+    }
+
+    /// Publish a payload as our own selection: `offer()` every MIME before `set_selection`.
+    fn publish_selection(&mut self, payload: Vec<(String, Vec<u8>)>) -> anyhow::Result<ObjectId> {
+        let qh = self.queue.handle();
+        // Fresh source per publish — never reuse one.
+        let source = self.wl_state.clipboard.manager.create_data_source(&qh, ());
+        for (mime, _) in &payload {
+            source.offer(mime.clone());
+        }
+        let id = source.id();
+        self.wl_state.clipboard.sources.insert(
+            id.clone(),
+            SourceEntry {
+                source: source.clone(),
+                payload,
+            },
+        );
+        self.wl_state.clipboard.device.set_selection(Some(&source));
+        self.wl_state.clipboard.owned_selection = Some(id.clone());
+        self.flush()?;
+        self.queue.roundtrip(&mut self.wl_state)?;
+        if self.wl_state.data_control_finished {
+            anyhow::bail!("ext_data_control_device_v1 finished; clipboard paste unavailable");
+        }
+        Ok(id)
+    }
+
+    /// Clear the selection when nothing was selected before the paste.
+    fn clear_selection(&mut self) -> anyhow::Result<()> {
+        self.wl_state.clipboard.device.set_selection(None);
+        self.wl_state.clipboard.owned_selection = None;
+        self.wl_state.clipboard.staged_id = None;
+        self.wl_state.clipboard.awaiting_paste_send = false;
+        self.flush()?;
+        self.queue.roundtrip(&mut self.wl_state)?;
+        Ok(())
+    }
+
+    /// Slice 1D: drain every pending Wayland event (flush + roundtrip) so `focused_app_id()`
+    /// reflects the compositor's *current* activated toplevel. Delivery time only — never at `start`.
+    pub fn sync_focus(&mut self) -> anyhow::Result<()> {
+        self.queue.roundtrip(&mut self.wl_state)?;
+        if self.wl_state.toplevel_list_finished {
+            anyhow::bail!("ext_foreign_toplevel_list_v1 finished; focus routing unavailable");
+        }
+        if self.wl_state.data_control_finished {
+            anyhow::bail!("ext_data_control_device_v1 finished; clipboard paste unavailable");
+        }
+        Ok(())
+    }
+
+    /// `app_id` of the activated toplevel, or `None` on an empty desktop.
+    pub fn focused_app_id(&self) -> Option<&str> {
+        self.wl_state.focus.focused_app_id()
     }
 
     pub fn step_and_render(&mut self, view: &OsdView, dt: f32) -> anyhow::Result<()> {
@@ -755,8 +1042,16 @@ impl GpuRenderer {
 
 struct WaylandState {
     configured: bool,
+    /// `ZwlrLayerSurfaceV1::Closed` only — overlay unmap; reset by `ClickThroughOverlay::create`.
     closed: bool,
+    /// `ext_foreign_toplevel_list_v1.finished` (or the cosmic info global retiring): focus routing
+    /// is dead, so the loop fails loud instead of silently typing blind.
+    toplevel_list_finished: bool,
+    /// `ext_data_control_device_v1.finished`: the clipboard device is dead, so pastes must fail loud.
+    data_control_finished: bool,
     pending_serial: Option<u32>,
+    focus: FocusTracker,
+    clipboard: Clipboard,
 }
 
 impl ClickThroughOverlay {
@@ -982,6 +1277,224 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
     }
+}
+
+// --- Slice 1D: passive toplevel focus tracking -----------------------------------------------
+
+impl Dispatch<ExtForeignToplevelListV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtForeignToplevelListV1,
+        event: ToplevelListEvent,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ToplevelListEvent::Toplevel { toplevel } => state.focus.on_toplevel(&toplevel, qh),
+            // Only sent after `stop` (which we never send) or when the compositor retires the
+            // list: focus routing is dead, so fail loud instead of silently typing blind.
+            ToplevelListEvent::Finished => state.toplevel_list_finished = true,
+            _ => {}
+        }
+    }
+
+    // `toplevel` is the ONLY server-created new_id here; its child data must be armed or the queue panics.
+    wayland_client::event_created_child!(WaylandState, ExtForeignToplevelListV1, [
+        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtForeignToplevelHandleV1,
+        event: ToplevelHandleEvent,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ToplevelHandleEvent::AppId { app_id } => state.focus.on_app_id(proxy, app_id),
+            ToplevelHandleEvent::Done => state.focus.on_ext_done(proxy),
+            // Strict destructor order: entry removed, cosmic handle destroyed FIRST, then ext.
+            ToplevelHandleEvent::Closed => state.focus.on_closed(proxy),
+            _ => {} // Title / Identifier: irrelevant to delivery routing.
+        }
+    }
+}
+
+impl Dispatch<ZcosmicToplevelInfoV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZcosmicToplevelInfoV1,
+        event: ToplevelInfoEvent,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            // Commits every staged activation flag atomically.
+            ToplevelInfoEvent::Done => state.focus.commit(),
+            // Same flag: the server destroys the info global right after `finished`, so routing is
+            // equally dead. `closed` stays reserved for the overlay.
+            ToplevelInfoEvent::Finished => state.toplevel_list_finished = true,
+            _ => {} // v1 `toplevel` (deprecated since 2) never reaches a v3 binding.
+        }
+    }
+}
+
+impl Dispatch<ZcosmicToplevelHandleV1, ObjectId> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZcosmicToplevelHandleV1,
+        event: CosmicToplevelEvent,
+        ext_id: &ObjectId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            // `state` is 4-byte LE u32 entries (2 == activated); the user data is the ext handle's id.
+            CosmicToplevelEvent::State { state: raw } => state.focus.on_state(ext_id, &raw),
+            _ => {} // output/workspace/geometry are `object` refs we never bind; v1/v2 events are deprecated.
+        }
+    }
+}
+
+// --- Slice 1D-C: in-process data-control clipboard -------------------------------------
+
+impl Dispatch<ExtDataControlManagerV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtDataControlManagerV1,
+        _event: <ExtDataControlManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtDataControlDeviceV1,
+        event: DataControlDeviceEvent,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            DataControlDeviceEvent::DataOffer { id } => {
+                state.clipboard.pending_offers.insert(id.id(), Vec::new());
+            }
+            DataControlDeviceEvent::Selection { id } => {
+                // Always drop the previous offer, even when the new selection is our own source
+                // (data-control devices DO receive selection events for their own sources).
+                if let Some(previous) = state.clipboard.selection_offer.take() {
+                    previous.destroy();
+                }
+                state.clipboard.selection_mimes.clear();
+                match id {
+                    Some(offer) => {
+                        state.clipboard.selection_mimes = state
+                            .clipboard
+                            .pending_offers
+                            .remove(&offer.id())
+                            .unwrap_or_default();
+                        state.clipboard.selection_offer = Some(offer.clone());
+                        // `owned_selection` stays authoritative; only `cancelled`, `selection(nil)`
+                        // and our own `set_selection(None)` may clear it.
+                    }
+                    None => state.clipboard.owned_selection = None,
+                }
+            }
+            DataControlDeviceEvent::PrimarySelection { id } => {
+                // Primary selection never feeds clipboard state: drop the offer immediately.
+                if let Some(offer) = id {
+                    state.clipboard.pending_offers.remove(&offer.id());
+                    offer.destroy();
+                }
+            }
+            DataControlDeviceEvent::Finished => state.data_control_finished = true,
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(WaylandState, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtDataControlOfferV1,
+        event: DataControlOfferEvent,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let DataControlOfferEvent::Offer { mime_type } = event {
+            state
+                .clipboard
+                .pending_offers
+                .entry(proxy.id())
+                .or_default()
+                .push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtDataControlSourceV1,
+        event: DataControlSourceEvent,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            DataControlSourceEvent::Send { mime_type, fd } => {
+                // Answer every request — including pre-chord reads and the password hint.
+                if let Some(entry) = state.clipboard.sources.get(&proxy.id())
+                    && let Some(bytes) = entry.bytes_for(&mime_type)
+                    && let Err(e) = clipboard::write_payload(&fd, bytes, Duration::from_millis(250))
+                {
+                    eprintln!("cosmic-dict: clipboard serve {mime_type} failed: {e:#}");
+                }
+                // Only a post-chord text read of the staged source proves the paste landed.
+                if state.clipboard.awaiting_paste_send
+                    && state.clipboard.staged_id.as_ref() == Some(&proxy.id())
+                    && clipboard::is_paste_text_mime(&mime_type)
+                {
+                    state.clipboard.paste_served = true;
+                }
+                drop(fd); // close immediately so the reader sees EOF
+            }
+            DataControlSourceEvent::Cancelled => {
+                if let Some(entry) = state.clipboard.sources.remove(&proxy.id()) {
+                    entry.source.destroy();
+                }
+                if state.clipboard.owned_selection.as_ref() == Some(&proxy.id()) {
+                    state.clipboard.owned_selection = None;
+                }
+                if state.clipboard.staged_id.as_ref() == Some(&proxy.id()) {
+                    state.clipboard.staged_id = None;
+                    state.clipboard.awaiting_paste_send = false;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Result of one atomic clipboard paste.
+pub struct PasteStats {
+    pub chars: usize,
+    pub millis: u128,
+    pub restored: bool,
 }
 
 #[cfg(test)]

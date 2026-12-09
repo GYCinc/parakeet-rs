@@ -23,6 +23,30 @@ pub const SAFE_EVDEV_CODES: &[u32] = &[
 ];
 pub const MAX_BATCH_UNIQUE_CHARS: usize = SAFE_EVDEV_CODES.len();
 
+/// Real `CLOCK_MONOTONIC` time in milliseconds — the clock compositors stamp input events with.
+/// `assert!` (not a silent `0`) because `CLOCK_MONOTONIC` cannot fail on Linux.
+pub fn monotonic_ms() -> u32 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: pointer to an initialized `timespec`; `CLOCK_MONOTONIC` is always valid on Linux.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    assert!(
+        rc == 0,
+        "clock_gettime(CLOCK_MONOTONIC) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    ((ts.tv_sec as u64 * 1000) + (ts.tv_nsec as u64 / 1_000_000)) as u32
+}
+
+/// Non-decreasing clamp for consecutive event timestamps: never move backward; a `u32` wrap
+/// (~49.7 days, the Wayland timestamp rollover) starts a new epoch instead of freezing the clock.
+pub const fn next_event_time(last: u32, now: u32) -> u32 {
+    if now >= last || last.wrapping_sub(now) > u32::MAX / 2 {
+        now
+    } else {
+        last
+    }
+}
+
 /// Convert target words-per-minute (`wpm == 0` means instant / max reliable speed)
 /// into `(key_press_duration, key_release_duration)` assuming 5 characters per word.
 pub fn wpm_to_key_timing(wpm: u32) -> (Duration, Duration) {
@@ -75,7 +99,8 @@ enum ActiveKeymap {
 /// Canonical Wayland text injector bound solely to `zwp_virtual_keyboard_manager_v1` (v1).
 pub struct VirtualKeyboard {
     vk: ZwpVirtualKeyboardV1,
-    time_ms: u32,
+    /// Last `CLOCK_MONOTONIC` ms stamped on a key event; timestamps never move backward.
+    last_time_ms: u32,
     base_keymap: String,
     base_table: HashMap<char, (u32, bool)>,
     active_keymap: ActiveKeymap,
@@ -95,11 +120,17 @@ impl VirtualKeyboard {
         let (base_keymap, base_table) = build_base_xkb_keymap();
         Self {
             vk,
-            time_ms: 1,
+            last_time_ms: 0,
             base_keymap,
             base_table,
             active_keymap: ActiveKeymap::None,
         }
+    }
+
+    /// Real `CLOCK_MONOTONIC` timestamp for the next key event; never moves backward.
+    fn tick(&mut self) -> u32 {
+        self.last_time_ms = next_event_time(self.last_time_ms, monotonic_ms());
+        self.last_time_ms
     }
 
     /// Type UTF-8 text into the currently focused Wayland client. English/Spanish take the Fast path
@@ -118,15 +149,66 @@ impl VirtualKeyboard {
         }
 
         let (press_dur, release_dur) = wpm_to_key_timing(wpm);
-        let press_ms = press_dur.as_millis().max(1) as u32;
-        let release_ms = release_dur.as_millis().max(1) as u32;
         let chars: Vec<char> = text.chars().collect();
 
         if chars.iter().all(|c| self.base_table.contains_key(c)) {
-            self.type_base(conn, queue, state, &chars, press_dur, release_dur, press_ms, release_ms, wpm)
+            self.type_base(conn, queue, state, &chars, press_dur, release_dur, wpm)
         } else {
-            self.type_dynamic(conn, queue, state, &chars, press_dur, release_dur, press_ms, release_ms, wpm)
+            self.type_dynamic(conn, queue, state, &chars, press_dur, release_dur, wpm)
         }
+    }
+
+    /// Upload the persistent base keymap unless it is already installed.
+    ///
+    /// Called before every paste chord so the first Chromium dictation after boot never trips
+    /// `error 0: modifiers sent before keymap` on the compositor side.
+    pub fn ensure_base_keymap<S>(
+        &mut self,
+        conn: &Connection,
+        queue: &mut EventQueue<S>,
+        state: &mut S,
+    ) -> Result<()>
+    where
+        S: Dispatch<ZwpVirtualKeyboardV1, ()> + 'static,
+    {
+        if self.active_keymap != ActiveKeymap::Base {
+            send_xkb_keymap(&self.vk, &self.base_keymap)?;
+            conn.flush()?;
+            queue.roundtrip(state)?;
+            self.active_keymap = ActiveKeymap::Base;
+        }
+        Ok(())
+    }
+
+    /// Send exactly one `Ctrl+V` chord (4 key events) using real `CLOCK_MONOTONIC` timestamps.
+    pub fn send_ctrl_v<S>(
+        &mut self,
+        conn: &Connection,
+        queue: &mut EventQueue<S>,
+        state: &mut S,
+    ) -> Result<()>
+    where
+        S: Dispatch<ZwpVirtualKeyboardV1, ()> + 'static,
+    {
+        // evdev KEY_LEFTCTRL = 29, KEY_V = 47; wl_keyboard modifier bit for Ctrl is 4.
+        const KEY_LEFTCTRL: u32 = 29;
+        const KEY_V: u32 = 47;
+        const CTRL_DEPRESSED: u32 = 4;
+
+        self.vk.modifiers(0, 0, 0, 0);
+        let ctrl_down = self.tick();
+        self.vk.key(ctrl_down, KEY_LEFTCTRL, 1);
+        self.vk.modifiers(CTRL_DEPRESSED, 0, 0, 0);
+        let v_down = self.tick();
+        self.vk.key(v_down, KEY_V, 1);
+        let v_up = self.tick();
+        self.vk.key(v_up, KEY_V, 0);
+        let ctrl_up = self.tick();
+        self.vk.key(ctrl_up, KEY_LEFTCTRL, 0);
+        self.vk.modifiers(0, 0, 0, 0);
+        conn.flush()?;
+        queue.roundtrip(state)?;
+        Ok(())
     }
 
     /// Fast path: upload the persistent Base keymap once, then drive printable-ASCII / Spanish text
@@ -139,8 +221,6 @@ impl VirtualKeyboard {
         chars: &[char],
         press_dur: Duration,
         release_dur: Duration,
-        press_ms: u32,
-        release_ms: u32,
         wpm: u32,
     ) -> Result<usize> {
         let mut keymaps_sent = 0usize;
@@ -153,7 +233,7 @@ impl VirtualKeyboard {
 
         self.vk.modifiers(0, 0, 0, 0);
         let mut shift_down = false;
-        let mut written: u64 = 0;
+        let mut written: usize = 0;
 
         for &ch in chars {
             let Some(&(evdev, shifted)) = self.base_table.get(&ch) else {
@@ -163,12 +243,12 @@ impl VirtualKeyboard {
                 self.vk.modifiers(if shifted { 1 } else { 0 }, 0, 0, 0);
                 shift_down = shifted;
             }
-            self.vk.key(self.time_ms, evdev, 1);
-            self.time_ms = self.time_ms.wrapping_add(if wpm == 0 { 1 } else { press_ms });
+            let pressed_at = self.tick();
+            self.vk.key(pressed_at, evdev, 1);
 
             if wpm == 0 {
-                self.vk.key(self.time_ms, evdev, 0);
-                self.time_ms = self.time_ms.wrapping_add(1);
+                let released_at = self.tick();
+                self.vk.key(released_at, evdev, 0);
                 written += 1;
                 // Flush the FIFO every 32 keys so 1,000+ char bursts never back up the send buffer.
                 if written % 32 == 0 {
@@ -177,8 +257,8 @@ impl VirtualKeyboard {
             } else {
                 conn.flush()?;
                 std::thread::sleep(press_dur);
-                self.vk.key(self.time_ms, evdev, 0);
-                self.time_ms = self.time_ms.wrapping_add(release_ms);
+                let released_at = self.tick();
+                self.vk.key(released_at, evdev, 0);
                 conn.flush()?;
                 std::thread::sleep(release_dur);
             }
@@ -200,8 +280,6 @@ impl VirtualKeyboard {
         chars: &[char],
         press_dur: Duration,
         release_dur: Duration,
-        press_ms: u32,
-        release_ms: u32,
         wpm: u32,
     ) -> Result<usize> {
         self.active_keymap = ActiveKeymap::Dynamic;
@@ -217,16 +295,16 @@ impl VirtualKeyboard {
 
             for &ch in slice {
                 if let Some(&keycode) = char_to_evdev.get(&ch) {
-                    self.vk.key(self.time_ms, keycode, 1);
-                    self.time_ms = self.time_ms.wrapping_add(if wpm == 0 { 1 } else { press_ms });
+                    let pressed_at = self.tick();
+                    self.vk.key(pressed_at, keycode, 1);
                     if wpm == 0 {
-                        self.vk.key(self.time_ms, keycode, 0);
-                        self.time_ms = self.time_ms.wrapping_add(1);
+                        let released_at = self.tick();
+                        self.vk.key(released_at, keycode, 0);
                     } else {
                         conn.flush()?;
                         std::thread::sleep(press_dur);
-                        self.vk.key(self.time_ms, keycode, 0);
-                        self.time_ms = self.time_ms.wrapping_add(release_ms);
+                        let released_at = self.tick();
+                        self.vk.key(released_at, keycode, 0);
                         conn.flush()?;
                         std::thread::sleep(release_dur);
                     }
@@ -404,6 +482,8 @@ fn build_base_xkb_keymap() -> (String, HashMap<char, (u32, bool)>) {
 
     // Left Shift so `vk.modifiers(1, 0, 0, 0)` selects Level 2. xkb code = evdev 42 + 8 = 50.
     keys.push(("LFSH".into(), 50u32, "Shift_L".into(), "Shift_L".into(), false));
+    // Left Control for the `Ctrl+V` paste chord. xkb code = evdev 29 + 8 = 37.
+    keys.push(("LCTL".into(), 37u32, "Control_L".into(), "Control_L".into(), false));
 
     let mut idx = 0usize;
     for &(ev, lo, hi) in ASCII {
@@ -447,6 +527,7 @@ fn build_base_xkb_keymap() -> (String, HashMap<char, (u32, bool)>) {
         }
     }
     out.push_str("    modifier_map Shift { <LFSH> };\n");
+    out.push_str("    modifier_map Control { <LCTL> };\n");
     out.push_str("  };\n};\n");
 
     (out, table)
@@ -569,6 +650,18 @@ mod tests {
     }
 
     #[test]
+    fn monotonic_clock_helper_is_nonzero_and_nondecreasing() {
+        let a = monotonic_ms();
+        let b = monotonic_ms();
+        assert!(a > 0, "CLOCK_MONOTONIC ms must be non-zero");
+        assert!(b >= a, "clock went backward: {a} -> {b}");
+        assert_eq!(next_event_time(a, b), b);
+        assert_eq!(next_event_time(100, 100), 100);
+        assert_eq!(next_event_time(100, 99), 100, "must never move backward");
+        assert_eq!(next_event_time(u32::MAX - 1, 5), 5, "u32 wrap starts a new epoch");
+    }
+
+    #[test]
     fn virtual_keyboard_protocol_version_is_v1() {
         assert_eq!(ZwpVirtualKeyboardManagerV1::interface().version, 1);
     }
@@ -609,6 +702,12 @@ mod tests {
         assert!(!keymap.contains("include \"complete\";"), "stray semicolon:\n{keymap}");
         assert!(keymap.contains("modifier_map Shift { <LFSH> };"), "no modifier_map:\n{keymap}");
         assert!(keymap.contains("<LFSH> = 50;"), "LFSH missing/wrong:\n{keymap}");
+        assert!(keymap.contains("<LCTL> = 37;"), "LCTL missing/wrong:\n{keymap}");
+        assert!(keymap.contains("Control_L"), "Control_L keysym missing:\n{keymap}");
+        assert!(
+            keymap.contains("modifier_map Control { <LCTL> };"),
+            "no Control modifier_map:\n{keymap}"
+        );
 
         let payload = nul_terminated(&keymap);
         assert_eq!(payload.len(), keymap.as_bytes().len() + 1);
