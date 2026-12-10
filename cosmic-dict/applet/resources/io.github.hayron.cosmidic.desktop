@@ -1,0 +1,16 @@
+[Desktop Entry]
+Name=Cosmidic
+Name[en]=Cosmidic
+Comment=COSMIC dictation control for the cosmic-dict daemon
+Comment[en]=COSMIC dictation control for the cosmic-dict daemon
+Type=Application
+Icon=audio-input-microphone-symbolic
+Exec=cosmidic %F
+Terminal=false
+StartupNotify=true
+Categories=COSMIC
+Keywords=COSMIC;dictation;speech;
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=Auto
+MimeType=
