@@ -158,59 +158,6 @@ impl VirtualKeyboard {
         }
     }
 
-    /// Upload the persistent base keymap unless it is already installed.
-    ///
-    /// Called before every paste chord so the first Chromium dictation after boot never trips
-    /// `error 0: modifiers sent before keymap` on the compositor side.
-    pub fn ensure_base_keymap<S>(
-        &mut self,
-        conn: &Connection,
-        queue: &mut EventQueue<S>,
-        state: &mut S,
-    ) -> Result<()>
-    where
-        S: Dispatch<ZwpVirtualKeyboardV1, ()> + 'static,
-    {
-        if self.active_keymap != ActiveKeymap::Base {
-            send_xkb_keymap(&self.vk, &self.base_keymap)?;
-            conn.flush()?;
-            queue.roundtrip(state)?;
-            self.active_keymap = ActiveKeymap::Base;
-        }
-        Ok(())
-    }
-
-    /// Send exactly one `Ctrl+V` chord (4 key events) using real `CLOCK_MONOTONIC` timestamps.
-    pub fn send_ctrl_v<S>(
-        &mut self,
-        conn: &Connection,
-        queue: &mut EventQueue<S>,
-        state: &mut S,
-    ) -> Result<()>
-    where
-        S: Dispatch<ZwpVirtualKeyboardV1, ()> + 'static,
-    {
-        // evdev KEY_LEFTCTRL = 29, KEY_V = 47; wl_keyboard modifier bit for Ctrl is 4.
-        const KEY_LEFTCTRL: u32 = 29;
-        const KEY_V: u32 = 47;
-        const CTRL_DEPRESSED: u32 = 4;
-
-        self.vk.modifiers(0, 0, 0, 0);
-        let ctrl_down = self.tick();
-        self.vk.key(ctrl_down, KEY_LEFTCTRL, 1);
-        self.vk.modifiers(CTRL_DEPRESSED, 0, 0, 0);
-        let v_down = self.tick();
-        self.vk.key(v_down, KEY_V, 1);
-        let v_up = self.tick();
-        self.vk.key(v_up, KEY_V, 0);
-        let ctrl_up = self.tick();
-        self.vk.key(ctrl_up, KEY_LEFTCTRL, 0);
-        self.vk.modifiers(0, 0, 0, 0);
-        conn.flush()?;
-        queue.roundtrip(state)?;
-        Ok(())
-    }
-
     /// Fast path: upload the persistent Base keymap once, then drive printable-ASCII / Spanish text
     /// through it with only shift-modifier toggles + key events — zero keymap reloads per utterance.
     fn type_base<S>(

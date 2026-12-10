@@ -1,11 +1,10 @@
 mod asr;
 mod audio;
-mod clipboard;
-mod focus;
+mod history;
 mod inject;
 mod ipc;
-mod history;
 mod osd;
+mod parakeet_c;
 mod theme;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,9 +17,8 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use asr::{AsrEngine, BackendKind, EngineKind};
+use asr::{AsrEngine, EngineKind};
 use audio::AudioCapture;
-use focus::DeliveryTarget;
 use ipc::{Command as IpcCommand, DictationMode, Response as IpcResponse, SocketGuard};
 use osd::{OsdAnchor, OsdView, OsdVisualState, WaylandHost};
 
@@ -28,7 +26,7 @@ use osd::{OsdAnchor, OsdView, OsdVisualState, WaylandHost};
 #[command(
     name = "cosmic-dict",
     version,
-    about = "COSMIC Wayland dictation daemon & floating Cosmic Nebula Overlay OSD powered by parakeet-rs"
+    about = "COSMIC Wayland dictation daemon & floating Cosmic Nebula Overlay OSD powered by parakeet-redux-c"
 )]
 struct Cli {
     /// Unix socket path for daemon/client communication.
@@ -47,13 +45,10 @@ struct Cli {
 enum Subcommands {
     /// Run the background dictation daemon (single Wayland + IPC + signal event loop).
     Daemon {
-        #[arg(long, value_enum, default_value_t = EngineKind::Tdt)]
+        #[arg(long, value_enum, default_value_t = EngineKind::Parakeet)]
         engine: EngineKind,
 
-        #[arg(long, value_enum, default_value_t = BackendKind::OrtCpu)]
-        backend: BackendKind,
-
-        /// Path to the model directory (defaults to $XDG_DATA_HOME/cosmic-dict/models/parakeet-redux-onnx for tdt).
+        /// Path to the model directory (defaults to $XDG_DATA_HOME/cosmic-dict/models/parakeet-redux-c).
         #[arg(long)]
         model: Option<PathBuf>,
 
@@ -153,9 +148,7 @@ enum AsrWork {
     FeedLive {
         samples: Vec<f32>,
     },
-    FinishLive {
-        ptt_fallback: Vec<f32>,
-    },
+    FinishLive,
     TranscribePtt {
         audio: Vec<f32>,
     },
@@ -260,13 +253,11 @@ struct AsrWorker {
     work_tx: Option<std_mpsc::Sender<AsrWork>>,
     event_rx: std_mpsc::Receiver<AsrEvent>,
     event_fd: Arc<EventFd>,
-    true_streaming: bool,
     handle: Option<JoinHandle<()>>,
 }
 
 impl AsrWorker {
     fn spawn(mut engine: AsrEngine) -> Result<Self> {
-        let true_streaming = engine.supports_true_streaming();
         let (work_tx, work_rx) = std_mpsc::channel::<AsrWork>();
         let (event_tx, event_rx) = std_mpsc::channel::<AsrEvent>();
         let event_fd = Arc::new(EventFd::new()?);
@@ -288,8 +279,8 @@ impl AsrWorker {
                             let _ = event_tx.send(AsrEvent::LiveChunk(res));
                             worker_event_fd.notify();
                         }
-                        AsrWork::FinishLive { ptt_fallback } => {
-                            let res = engine.finish_live(ptt_fallback);
+                        AsrWork::FinishLive => {
+                            let res = engine.finish_live();
                             let _ = event_tx.send(AsrEvent::FinalText(res));
                             worker_event_fd.notify();
                         }
@@ -308,7 +299,6 @@ impl AsrWorker {
             work_tx: Some(work_tx),
             event_rx,
             event_fd,
-            true_streaming,
             handle: Some(handle),
         })
     }
@@ -373,18 +363,18 @@ impl SessionState {
     }
 }
 
-fn default_tdt_model_dir() -> PathBuf {
+fn default_model_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("cosmic-dict/models/parakeet-redux-onnx");
+            return PathBuf::from(xdg).join("cosmic-dict/models/parakeet-redux-c");
         }
     }
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
-            return PathBuf::from(home).join(".local/share/cosmic-dict/models/parakeet-redux-onnx");
+            return PathBuf::from(home).join(".local/share/cosmic-dict/models/parakeet-redux-c");
         }
     }
-    PathBuf::from(".local/share/cosmic-dict/models/parakeet-redux-onnx")
+    PathBuf::from(".local/share/cosmic-dict/models/parakeet-redux-c")
 }
 
 fn default_cpu_threads() -> usize {
@@ -395,7 +385,6 @@ fn default_cpu_threads() -> usize {
 
 struct DaemonArgs {
     engine: EngineKind,
-    backend: BackendKind,
     model: Option<PathBuf>,
     threads: usize,
     mode: DictationMode,
@@ -421,7 +410,6 @@ fn main() -> Result<()> {
     match cli.command {
         Subcommands::Daemon {
             engine,
-            backend,
             model,
             threads,
             mode,
@@ -440,13 +428,11 @@ fn main() -> Result<()> {
         } => {
             let model = match (engine, model) {
                 (EngineKind::Mock, m) => m,
-                (EngineKind::Tdt, None) => Some(default_tdt_model_dir()),
-                (_, Some(dir)) => Some(dir),
-                (_, None) => bail!("--model <DIR> is required when --engine is {engine}"),
+                (EngineKind::Parakeet, None) => Some(default_model_dir()),
+                (EngineKind::Parakeet, Some(dir)) => Some(dir),
             };
             let args = DaemonArgs {
                 engine,
-                backend,
                 model,
                 threads,
                 mode,
@@ -603,73 +589,24 @@ impl DaemonCtx {
         };
     }
 
-    /// Brief (~350 ms) visible pulse for "saved to history, nothing focused": the `FlashError`
-    /// visual is the only non-`Idle` state `NebulaAnim::step` maps, so no shader changes are needed.
-    fn flash_saved(&mut self) {
-        self.session = SessionState::Flashing {
-            deadline: Instant::now() + Duration::from_millis(350),
-            is_error: true,
-        };
-    }
-
-    /// Slice 1D: delivery-time routing for dictation transcripts and `type-last`.
-    ///
-    /// History was already written by the caller, so skipping is lossless. Focus is synced here
-    /// (never at `start`): a roundtrip drains pending toplevel events, then the activated window's
-    /// `app_id` selects the delivery mode.
+    /// Deliver saved transcript text directly through the Wayland virtual keyboard.
     fn deliver(&mut self, wayland: &mut WaylandHost, text: &str, last: bool) {
-        if let Err(e) = wayland.sync_focus() {
-            self.flash_error(&format!("Wayland focus sync failed: {e}"));
-            return;
-        }
-        let app_id = wayland.focused_app_id().map(str::to_owned);
-        let target = DeliveryTarget::from_app_id(app_id.as_deref());
         let chars = text.chars().count();
-        match target {
-            DeliveryTarget::None => {
-                eprintln!(
-                    "cosmic-dict: skipped injection ({chars} chars, target=none — saved to history)"
-                );
-                self.flash_saved();
-            }
-            DeliveryTarget::Instant => {
-                let inject_t0 = Instant::now();
-                match wayland.type_text(text, self.wpm) {
-                    Ok(keymaps) => {
-                        let inject_ms = inject_t0.elapsed().as_millis();
-                        let target_id = app_id.as_deref().unwrap_or("?");
-                        if last {
-                            eprintln!(
-                                "cosmic-dict: typed last transcript ({chars} chars, inject={inject_ms}ms, keymaps={keymaps}, target={target_id}, mode={})",
-                                target.mode()
-                            );
-                        } else {
-                            eprintln!(
-                                "cosmic-dict: typed {chars} chars (inject={inject_ms}ms, keymaps={keymaps}, target={target_id}, mode={})",
-                                target.mode()
-                            );
-                        }
-                    }
-                    Err(e) => self.flash_error(&format!("Virtual keyboard error: {e}")),
+        let started = Instant::now();
+        match wayland.type_text(text, self.wpm) {
+            Ok(keymaps) => {
+                let inject_ms = started.elapsed().as_millis();
+                if last {
+                    eprintln!(
+                        "cosmic-dict: typed last transcript ({chars} chars, inject={inject_ms}ms, keymaps={keymaps})"
+                    );
+                } else {
+                    eprintln!(
+                        "cosmic-dict: typed {chars} chars (inject={inject_ms}ms, keymaps={keymaps})"
+                    );
                 }
             }
-            DeliveryTarget::Chromium => match wayland.paste_text(text) {
-                Ok(stats) => {
-                    let target_id = app_id.as_deref().unwrap_or("?");
-                    if last {
-                        eprintln!(
-                            "cosmic-dict: pasted last transcript ({} chars, paste={}ms, target={target_id}, mode=paste, clipboard_restored={})",
-                            stats.chars, stats.millis, stats.restored
-                        );
-                    } else {
-                        eprintln!(
-                            "cosmic-dict: pasted {} chars (paste={}ms, target={target_id}, mode=paste, clipboard_restored={})",
-                            stats.chars, stats.millis, stats.restored
-                        );
-                    }
-                }
-                Err(e) => self.flash_error(&format!("Clipboard paste error: {e}")),
-            },
+            Err(e) => self.flash_error(&format!("Virtual keyboard error: {e}")),
         }
     }
 
@@ -824,7 +761,6 @@ impl DaemonCtx {
             self.pending_inject = Some(pending); // not due yet — retry on the next tick
             return;
         }
-        // Slice 1D: route by the toplevel that is focused at delivery time.
         self.deliver(wayland, &pending.text, true);
     }
 
@@ -872,9 +808,7 @@ impl DaemonCtx {
 
         let send_res = match self.mode {
             DictationMode::Ptt => worker.send(AsrWork::TranscribePtt { audio: ptt_buffer }),
-            DictationMode::Live => worker.send(AsrWork::FinishLive {
-                ptt_fallback: ptt_buffer,
-            }),
+            DictationMode::Live => worker.send(AsrWork::FinishLive),
         };
 
         if send_res.is_err() {
@@ -910,13 +844,9 @@ impl DaemonCtx {
             match self.mode {
                 DictationMode::Ptt => ptt_buffer.extend_from_slice(&frame.samples),
                 DictationMode::Live => {
-                    if worker.true_streaming {
-                        let _ = worker.send(AsrWork::FeedLive {
-                            samples: frame.samples,
-                        });
-                    } else {
-                        ptt_buffer.extend_from_slice(&frame.samples);
-                    }
+                    let _ = worker.send(AsrWork::FeedLive {
+                        samples: frame.samples,
+                    });
                 }
             }
         }
@@ -981,7 +911,6 @@ impl DaemonCtx {
                         }
                     }
 
-                    // Slice 1D: delivery-time routing (focus synced here, never at `start`).
                     self.deliver(wayland, to_inject, false);
                 }
                 AsrEvent::FinalText(Err(e)) => {
@@ -1018,10 +947,6 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     if args.threads == 0 {
         bail!("--threads must be >= 1");
     }
-    // Set before spawning any threads (Rayon / ORT / Wayland / ASR).
-    unsafe {
-        std::env::set_var("RAYON_NUM_THREADS", args.threads.to_string());
-    }
 
     // Fail loudly at startup before entering the event loop if signals, audio, Wayland globals,
     // or the ASR model are missing/invalid. SignalFd blocks SIGINT/SIGTERM/SIGHUP before any thread spawns.
@@ -1044,7 +969,6 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     wayland.set_palette(initial_palette);
     let asr_engine = AsrEngine::load(
         args.engine,
-        args.backend,
         args.model.as_deref(),
         &args.lang,
         args.threads,
@@ -1188,7 +1112,7 @@ mod tests {
 
     #[test]
     fn asr_worker_transcribes_and_joins_cleanly_on_drop() {
-        let engine = AsrEngine::load(EngineKind::Mock, BackendKind::OrtCpu, None, "en-US", 4).unwrap();
+        let engine = AsrEngine::load(EngineKind::Mock, None, "en-US", 4).unwrap();
         let worker = AsrWorker::spawn(engine).unwrap();
 
         worker
@@ -1243,7 +1167,6 @@ mod tests {
     fn classic_with_accent_fails_loud_at_boot() {
         let args = DaemonArgs {
             engine: EngineKind::Mock,
-            backend: BackendKind::OrtCpu,
             model: None,
             threads: 4,
             mode: DictationMode::Ptt,
@@ -1305,7 +1228,7 @@ mod tests {
     #[test]
     fn type_last_fails_loud_on_empty_or_disabled_history() {
         let worker = AsrWorker::spawn(
-            AsrEngine::load(EngineKind::Mock, BackendKind::OrtCpu, None, "en-US", 4).unwrap(),
+            AsrEngine::load(EngineKind::Mock, None, "en-US", 4).unwrap(),
         )
         .unwrap();
         let dir = std::env::temp_dir().join(format!("cosmic-dict-typelast-{}", std::process::id()));
@@ -1363,8 +1286,38 @@ mod tests {
     }
 
     #[test]
-    fn default_tdt_model_dir_points_to_xdg_or_local_share() {
-        let path = default_tdt_model_dir();
-        assert!(path.ends_with("cosmic-dict/models/parakeet-redux-onnx"));
+    fn default_model_dir_points_to_xdg_or_local_share() {
+        let path = default_model_dir();
+        assert!(path.ends_with("cosmic-dict/models/parakeet-redux-c"));
+    }
+
+    #[test]
+    fn daemon_cli_rejects_removed_backend_flag_and_defaults_to_parakeet() {
+        assert!(
+            Cli::try_parse_from(["cosmic-dict", "daemon", "--backend"]).is_err(),
+            "--backend flag must not exist"
+        );
+        let cli = Cli::try_parse_from([
+            "cosmic-dict",
+            "daemon",
+            "--model",
+            "/tmp/parakeet-redux-c",
+            "--scheme",
+            "triadic",
+        ])
+        .unwrap();
+        match cli.command {
+            Subcommands::Daemon {
+                engine,
+                model,
+                scheme,
+                ..
+            } => {
+                assert_eq!(engine, EngineKind::Parakeet);
+                assert_eq!(model, Some(PathBuf::from("/tmp/parakeet-redux-c")));
+                assert_eq!(scheme, theme::ColorScheme::Triadic);
+            }
+            other => panic!("expected Daemon command, got {other:?}"),
+        }
     }
 }
