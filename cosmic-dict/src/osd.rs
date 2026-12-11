@@ -451,7 +451,9 @@ impl WaylandHost {
     fn unmap_overlay(&mut self) {
         if !matches!(self.overlay, OverlayState::Unmapped) {
             self.overlay = OverlayState::Unmapped;
+            // intentionally ignored: best-effort flush/sync during overlay teardown; fatal display errors surface on the main loop
             let _ = self.flush();
+            // intentionally ignored: best-effort flush/sync during overlay teardown; fatal display errors surface on the main loop
             let _ = self.queue.roundtrip(&mut self.wl_state);
         }
     }
@@ -460,6 +462,7 @@ impl WaylandHost {
 impl Drop for WaylandHost {
     fn drop(&mut self) {
         self.overlay = OverlayState::Unmapped;
+        // intentionally ignored: Drop cannot return errors while disconnecting from Wayland
         let _ = self.flush();
     }
 }
@@ -575,6 +578,7 @@ impl GpuRenderer {
             None => true,
         };
         if needs_rebuild {
+            // intentionally ignored: keeps bind_group_layout field referenced without changing GpuRenderer layout
             let _ = &self.bind_group_layout;
             let pipeline = self
                 .device
@@ -776,6 +780,7 @@ impl ClickThroughOverlay {
         if state.closed {
             layer_surface.destroy();
             surface.destroy();
+            // intentionally ignored: already returning an error after cleaning up failed overlay
             let _ = conn.flush();
             anyhow::bail!("compositor closed overlay before initial configure");
         }
@@ -794,6 +799,7 @@ impl ClickThroughOverlay {
             Err(e) => {
                 layer_surface.destroy();
                 surface.destroy();
+                // intentionally ignored: already returning an error after cleaning up failed overlay
                 let _ = conn.flush();
                 return Err(e);
             }

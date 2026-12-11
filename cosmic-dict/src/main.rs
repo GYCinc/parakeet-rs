@@ -9,7 +9,7 @@ mod theme;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -142,7 +142,6 @@ enum Subcommands {
 enum AsrWork {
     SetLang {
         lang: String,
-        reply: std_mpsc::SyncSender<Result<()>>,
     },
     ResetLive,
     FeedLive {
@@ -156,6 +155,10 @@ enum AsrWork {
 }
 
 enum AsrEvent {
+    LangSet {
+        lang: String,
+        result: Result<(), String>,
+    },
     LiveChunk(Result<String>),
     FinalText(Result<String>),
 }
@@ -178,6 +181,7 @@ impl EventFd {
 
     fn notify(&self) {
         let val: u64 = 1;
+        // intentionally ignored: EAGAIN on eventfd means counter is saturated and a wakeup is already pending
         let _ = unsafe {
             libc::write(
                 self.0.as_raw_fd(),
@@ -268,25 +272,38 @@ impl AsrWorker {
             .spawn(move || {
                 while let Ok(work) = work_rx.recv() {
                     match work {
-                        AsrWork::SetLang { lang, reply } => {
-                            let _ = reply.send(engine.set_lang(&lang));
+                        AsrWork::SetLang { lang } => {
+                            let res = engine.set_lang(&lang).map_err(|e| e.to_string());
+                            if event_tx
+                                .send(AsrEvent::LangSet { lang, result: res })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            worker_event_fd.notify();
                         }
                         AsrWork::ResetLive => {
                             engine.reset_live();
                         }
                         AsrWork::FeedLive { samples } => {
                             let res = engine.feed_live(&samples);
-                            let _ = event_tx.send(AsrEvent::LiveChunk(res));
+                            if event_tx.send(AsrEvent::LiveChunk(res)).is_err() {
+                                break;
+                            }
                             worker_event_fd.notify();
                         }
                         AsrWork::FinishLive => {
                             let res = engine.finish_live();
-                            let _ = event_tx.send(AsrEvent::FinalText(res));
+                            if event_tx.send(AsrEvent::FinalText(res)).is_err() {
+                                break;
+                            }
                             worker_event_fd.notify();
                         }
                         AsrWork::TranscribePtt { audio } => {
                             let res = engine.transcribe_ptt(audio);
-                            let _ = event_tx.send(AsrEvent::FinalText(res));
+                            if event_tx.send(AsrEvent::FinalText(res)).is_err() {
+                                break;
+                            }
                             worker_event_fd.notify();
                         }
                         AsrWork::Shutdown => break,
@@ -323,11 +340,14 @@ impl AsrWorker {
 impl Drop for AsrWorker {
     fn drop(&mut self) {
         if let Some(tx) = self.work_tx.take() {
+            // intentionally ignored: worker thread may already have exited during Drop
             let _ = tx.send(AsrWork::Shutdown);
             drop(tx);
         }
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                eprintln!("cosmic-dict: warning: ASR worker thread panicked during shutdown");
+            }
         }
     }
 }
@@ -340,6 +360,7 @@ enum SessionState {
         audio_rx: std_mpsc::Receiver<audio::AudioFrame>,
         ptt_buffer: Vec<f32>,
         emitted_live: bool,
+        feed_live_drop_count: u64,
         rms: f32,
         bands: [f32; 3],
     },
@@ -403,9 +424,15 @@ struct DaemonArgs {
     socket: PathBuf,
 }
 
+fn resolve_socket(cli_socket: Option<PathBuf>) -> Result<PathBuf> {
+    match cli_socket {
+        Some(p) => Ok(p),
+        None => ipc::default_socket_path(),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let socket = cli.socket.unwrap_or_else(ipc::default_socket_path);
 
     match cli.command {
         Subcommands::Daemon {
@@ -426,6 +453,7 @@ fn main() -> Result<()> {
             history,
             no_history,
         } => {
+            let socket = resolve_socket(cli.socket)?;
             let model = match (engine, model) {
                 (EngineKind::Mock, m) => m,
                 (EngineKind::Parakeet, None) => Some(default_model_dir()),
@@ -452,15 +480,39 @@ fn main() -> Result<()> {
             };
             run_daemon(args)
         }
-        Subcommands::Toggle => send_cli_cmd(&socket, IpcCommand::Toggle, cli.json),
-        Subcommands::Start => send_cli_cmd(&socket, IpcCommand::Start, cli.json),
-        Subcommands::Stop => send_cli_cmd(&socket, IpcCommand::Stop, cli.json),
-        Subcommands::Mode { mode } => send_cli_cmd(&socket, IpcCommand::SetMode(mode), cli.json),
-        Subcommands::Lang { lang } => send_cli_cmd(&socket, IpcCommand::SetLang(lang), cli.json),
-        Subcommands::Wpm { wpm } => send_cli_cmd(&socket, IpcCommand::SetWpm(wpm), cli.json),
-        Subcommands::Status => send_cli_cmd(&socket, IpcCommand::Status, cli.json),
-        Subcommands::TypeLast => send_cli_cmd(&socket, IpcCommand::TypeLast, cli.json),
-        Subcommands::Quit => send_cli_cmd(&socket, IpcCommand::Quit, cli.json),
+        Subcommands::Toggle => {
+            send_cli_cmd(&resolve_socket(cli.socket)?, IpcCommand::Toggle, cli.json)
+        }
+        Subcommands::Start => {
+            send_cli_cmd(&resolve_socket(cli.socket)?, IpcCommand::Start, cli.json)
+        }
+        Subcommands::Stop => {
+            send_cli_cmd(&resolve_socket(cli.socket)?, IpcCommand::Stop, cli.json)
+        }
+        Subcommands::Mode { mode } => send_cli_cmd(
+            &resolve_socket(cli.socket)?,
+            IpcCommand::SetMode(mode),
+            cli.json,
+        ),
+        Subcommands::Lang { lang } => send_cli_cmd(
+            &resolve_socket(cli.socket)?,
+            IpcCommand::SetLang(lang),
+            cli.json,
+        ),
+        Subcommands::Wpm { wpm } => send_cli_cmd(
+            &resolve_socket(cli.socket)?,
+            IpcCommand::SetWpm(wpm),
+            cli.json,
+        ),
+        Subcommands::Status => {
+            send_cli_cmd(&resolve_socket(cli.socket)?, IpcCommand::Status, cli.json)
+        }
+        Subcommands::TypeLast => {
+            send_cli_cmd(&resolve_socket(cli.socket)?, IpcCommand::TypeLast, cli.json)
+        }
+        Subcommands::Quit => {
+            send_cli_cmd(&resolve_socket(cli.socket)?, IpcCommand::Quit, cli.json)
+        }
         Subcommands::Last { history } => {
             let path = match history {
                 Some(p) => p,
@@ -514,19 +566,131 @@ fn send_cli_cmd(socket: &PathBuf, cmd: IpcCommand, json_out: bool) -> Result<()>
     Ok(())
 }
 
-/// A `type-last` injection waiting for its modifier-release delay (`inject_delay_ms`) to elapse.
+const IPC_IO_TIMEOUT: Duration = Duration::from_millis(50);
+const IPC_MAX_LINE_BYTES: usize = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+enum IpcReadError {
+    Eof,
+    TimedOut,
+    TooLong,
+    Io(String),
+}
+
+fn read_bounded_ipc_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::result::Result<String, IpcReadError> {
+    let mut buf = Vec::new();
+    match reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+    {
+        Ok(0) => Err(IpcReadError::Eof),
+        Ok(_) => {
+            if buf.len() > max_bytes {
+                Err(IpcReadError::TooLong)
+            } else {
+                String::from_utf8(buf)
+                    .map_err(|e| IpcReadError::Io(format!("invalid UTF-8: {e}")))
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(IpcReadError::TimedOut)
+        }
+        Err(e) => Err(IpcReadError::Io(e.to_string())),
+    }
+}
+
+fn live_final_delivery<'a>(
+    mode: DictationMode,
+    emitted_live: bool,
+    trimmed: &'a str,
+) -> Option<&'a str> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    match (mode, emitted_live) {
+        (DictationMode::Live, true) => None,
+        (DictationMode::Live, false) => Some(trimmed),
+        (DictationMode::Ptt, _) => Some(trimmed),
+    }
+}
+
+/// A deferred text injection waiting for its modifier-release delay (`inject_delay_ms`) to elapse.
 ///
-/// Scheduled from the IPC handler so the reply is sent immediately; the main loop performs the
-/// actual `type_text` once `due` passes, after the shortcut's modifiers have been released.
+/// Scheduled so the main loop never blocks on `sleep`; delivery happens on a later poll iteration
+/// once `due` passes, after any shortcut modifiers have been released.
 struct PendingInject {
     text: String,
     due: Instant,
+    last: bool,
+}
+
+fn schedule_pending_inject(
+    text: String,
+    origin: Instant,
+    inject_delay_ms: u64,
+    now: Instant,
+    last: bool,
+) -> PendingInject {
+    let target = origin + Duration::from_millis(inject_delay_ms);
+    let due = if target > now { target } else { now };
+    PendingInject { text, due, last }
+}
+
+enum PendingOutcome {
+    Empty,
+    NotDue,
+    DroppedBusy { chars: usize, state: &'static str },
+    Ready(PendingInject),
+}
+
+fn poll_pending_inject(
+    pending_slot: &mut Option<PendingInject>,
+    session: &SessionState,
+    now: Instant,
+) -> PendingOutcome {
+    let Some(pending) = pending_slot.take() else {
+        return PendingOutcome::Empty;
+    };
+    if !matches!(session, SessionState::Idle | SessionState::Flashing { .. }) {
+        return PendingOutcome::DroppedBusy {
+            chars: pending.text.chars().count(),
+            state: session.as_str(),
+        };
+    }
+    if now < pending.due {
+        *pending_slot = Some(pending);
+        return PendingOutcome::NotDue;
+    }
+    PendingOutcome::Ready(pending)
+}
+
+fn configure_ipc_stream(stream: &UnixStream) -> Result<()> {
+    stream
+        .set_nonblocking(false)
+        .context("set_nonblocking(false)")?;
+    stream
+        .set_read_timeout(Some(IPC_IO_TIMEOUT))
+        .context("set_read_timeout")?;
+    stream
+        .set_write_timeout(Some(IPC_IO_TIMEOUT))
+        .context("set_write_timeout")?;
+    Ok(())
 }
 
 struct DaemonCtx {
     session: SessionState,
     mode: DictationMode,
     lang: String,
+    pending_lang: Option<String>,
     inject_delay_ms: u64,
     wpm: u32,
     history: Option<history::History>,
@@ -620,46 +784,74 @@ impl DaemonCtx {
     }
 
     fn handle_ipc_stream(&mut self, stream: UnixStream, worker: &AsrWorker) {
-        let _ = stream.set_nonblocking(false);
-        let timeout = Some(Duration::from_millis(500));
-        let _ = stream.set_read_timeout(timeout);
-        let _ = stream.set_write_timeout(timeout);
-
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        if let Err(e) = configure_ipc_stream(&stream) {
+            eprintln!("cosmic-dict: ipc stream setup failed: {e:#}");
             return;
         }
-        let resp = match serde_json::from_str::<IpcCommand>(line.trim_end()) {
-            Ok(cmd) => self.handle_ipc_command(cmd, worker),
-            Err(e) => IpcResponse::Err {
-                error: format!("invalid command: {e}"),
+
+        let mut reader = BufReader::new(stream);
+        let resp = match read_bounded_ipc_line(&mut reader, IPC_MAX_LINE_BYTES) {
+            Ok(line) => match serde_json::from_str::<IpcCommand>(line.trim_end()) {
+                Ok(cmd) => self.handle_ipc_command(cmd, worker),
+                Err(e) => IpcResponse::Err {
+                    error: format!("invalid command: {e}"),
+                },
             },
+            Err(IpcReadError::Eof) => return,
+            Err(IpcReadError::TimedOut) => {
+                eprintln!("cosmic-dict: ipc client read timed out; dropping connection");
+                return;
+            }
+            Err(IpcReadError::TooLong) => IpcResponse::Err {
+                error: format!("request exceeds {IPC_MAX_LINE_BYTES} byte limit"),
+            },
+            Err(IpcReadError::Io(e)) => {
+                eprintln!("cosmic-dict: ipc read failed: {e}");
+                return;
+            }
         };
-        if let Ok(mut out) = serde_json::to_string(&resp) {
-            out.push('\n');
-            let mut stream = reader.into_inner();
-            let _ = stream.write_all(out.as_bytes());
-            let _ = stream.flush();
+
+        match serde_json::to_string(&resp) {
+            Ok(mut out) => {
+                out.push('\n');
+                let mut stream = reader.into_inner();
+                if let Err(e) = stream.write_all(out.as_bytes()).and_then(|_| stream.flush()) {
+                    eprintln!("cosmic-dict: ipc write failed: {e}");
+                }
+            }
+            Err(e) => {
+                eprintln!("cosmic-dict: ipc response serialize failed: {e}");
+            }
         }
     }
 
     fn handle_ipc_command(&mut self, cmd: IpcCommand, worker: &AsrWorker) -> IpcResponse {
         match cmd {
             IpcCommand::Status => self.response_ok("ok"),
-            IpcCommand::TypeLast => match self.last_transcript_for_typing() {
-                Ok(text) => {
-                    let chars = text.chars().count();
-                    self.pending_inject = Some(PendingInject {
-                        text,
-                        due: Instant::now() + Duration::from_millis(self.inject_delay_ms),
-                    });
-                    self.response_ok(format!("typing last transcript ({chars} chars)"))
+            IpcCommand::TypeLast => {
+                if !matches!(self.session, SessionState::Idle | SessionState::Flashing { .. }) {
+                    return IpcResponse::Err {
+                        error: format!("cannot type last while state is {}", self.session.as_str()),
+                    };
                 }
-                Err(e) => IpcResponse::Err {
-                    error: e.to_string(),
-                },
-            },
+                match self.last_transcript_for_typing() {
+                    Ok(text) => {
+                        let chars = text.chars().count();
+                        let now = Instant::now();
+                        self.pending_inject = Some(schedule_pending_inject(
+                            text,
+                            now,
+                            self.inject_delay_ms,
+                            now,
+                            true,
+                        ));
+                        self.response_ok(format!("typing last transcript ({chars} chars)"))
+                    }
+                    Err(e) => IpcResponse::Err {
+                        error: e.to_string(),
+                    },
+                }
+            }
             IpcCommand::Quit => {
                 self.running = false;
                 self.response_ok("shutting down")
@@ -682,30 +874,20 @@ impl DaemonCtx {
                 }
             }
             IpcCommand::SetLang(new_lang) => {
-                let (tx, rx) = std_mpsc::sync_channel(1);
-                if worker
-                    .send(AsrWork::SetLang {
-                        lang: new_lang.clone(),
-                        reply: tx,
-                    })
-                    .is_err()
-                {
+                if matches!(self.session, SessionState::Listening { .. }) {
                     return IpcResponse::Err {
-                        error: "ASR worker unavailable".into(),
+                        error: "stop recording before switching language".into(),
                     };
                 }
-                match rx.recv_timeout(Duration::from_secs(2)) {
-                    Ok(Ok(())) => {
-                        self.lang = new_lang.clone();
-                        self.response_ok(format!("language set to {new_lang}"))
-                    }
-                    Ok(Err(e)) => IpcResponse::Err {
-                        error: e.to_string(),
-                    },
-                    Err(_) => IpcResponse::Err {
-                        error: "ASR worker timed out setting language".into(),
-                    },
+                if let Err(e) = worker.send(AsrWork::SetLang {
+                    lang: new_lang.clone(),
+                }) {
+                    return IpcResponse::Err {
+                        error: format!("ASR worker unavailable: {e}"),
+                    };
                 }
+                self.pending_lang = Some(new_lang);
+                self.response_ok("language change requested")
             }
             IpcCommand::Toggle => match self.session {
                 SessionState::Idle | SessionState::Flashing { .. } => self.start_listening(worker),
@@ -751,30 +933,40 @@ impl DaemonCtx {
         }
     }
 
-    /// Inject a pending `type-last` transcript once its modifier-release delay has elapsed.
-    /// Runs on the main loop so the IPC reply is immediate and the CLI never blocks on typing.
+    /// Inject a pending transcript once its modifier-release delay has elapsed.
+    /// Runs on the main loop so neither IPC nor ASR delivery ever sleeps the poll loop.
     fn run_pending_inject(&mut self, wayland: &mut WaylandHost) {
-        let Some(pending) = self.pending_inject.take() else {
-            return;
-        };
-        if Instant::now() < pending.due {
-            self.pending_inject = Some(pending); // not due yet — retry on the next tick
-            return;
+        match poll_pending_inject(&mut self.pending_inject, &self.session, Instant::now()) {
+            PendingOutcome::Empty | PendingOutcome::NotDue => {}
+            PendingOutcome::DroppedBusy { chars, state } => {
+                eprintln!(
+                    "cosmic-dict: dropping pending inject ({chars} chars): session is {state}"
+                );
+            }
+            PendingOutcome::Ready(pending) => {
+                self.deliver(wayland, &pending.text, pending.last);
+            }
         }
-        self.deliver(wayland, &pending.text, true);
     }
 
     fn start_listening(&mut self, worker: &AsrWorker) -> IpcResponse {
         match AudioCapture::start() {
             Ok((capture, audio_rx)) => {
                 if self.mode == DictationMode::Live {
-                    let _ = worker.send(AsrWork::ResetLive);
+                    if let Err(e) = worker.send(AsrWork::ResetLive) {
+                        capture.stop();
+                        self.flash_error(&format!("ASR worker unavailable: {e}"));
+                        return IpcResponse::Err {
+                            error: format!("ASR worker unavailable: {e}"),
+                        };
+                    }
                 }
                 self.session = SessionState::Listening {
                     capture,
                     audio_rx,
                     ptt_buffer: Vec::new(),
                     emitted_live: false,
+                    feed_live_drop_count: 0,
                     rms: 0.0,
                     bands: [0.0; 3],
                 };
@@ -796,6 +988,7 @@ impl DaemonCtx {
             capture,
             ptt_buffer,
             emitted_live,
+            feed_live_drop_count,
             ..
         } = std::mem::replace(&mut self.session, SessionState::Idle)
         else {
@@ -805,6 +998,11 @@ impl DaemonCtx {
         };
 
         capture.stop();
+        if feed_live_drop_count > 1 {
+            eprintln!(
+                "cosmic-dict: dropped {feed_live_drop_count} live audio frames (ASR worker unavailable)"
+            );
+        }
 
         let send_res = match self.mode {
             DictationMode::Ptt => worker.send(AsrWork::TranscribePtt { audio: ptt_buffer }),
@@ -829,6 +1027,7 @@ impl DaemonCtx {
         let SessionState::Listening {
             ref audio_rx,
             ref mut ptt_buffer,
+            ref mut feed_live_drop_count,
             ref mut rms,
             ref mut bands,
             ..
@@ -844,10 +1043,84 @@ impl DaemonCtx {
             match self.mode {
                 DictationMode::Ptt => ptt_buffer.extend_from_slice(&frame.samples),
                 DictationMode::Live => {
-                    let _ = worker.send(AsrWork::FeedLive {
+                    if let Err(e) = worker.send(AsrWork::FeedLive {
                         samples: frame.samples,
-                    });
+                    }) {
+                        *feed_live_drop_count += 1;
+                        if *feed_live_drop_count == 1 {
+                            eprintln!("cosmic-dict: failed to send live audio to ASR worker: {e}");
+                        }
+                    }
                 }
+            }
+        }
+    }
+
+    fn handle_lang_set(&mut self, lang: String, result: std::result::Result<(), String>) {
+        if self.pending_lang.as_deref() == Some(lang.as_str()) {
+            self.pending_lang = None;
+        }
+        match result {
+            Ok(()) => {
+                self.lang = lang;
+                eprintln!("cosmic-dict: language set to {}", self.lang);
+            }
+            Err(e) => {
+                let msg = format!("Language switch to {lang} failed: {e}");
+                if matches!(self.session, SessionState::Idle | SessionState::Flashing { .. }) {
+                    self.flash_error(&msg);
+                } else {
+                    eprintln!("cosmic-dict: {msg}");
+                }
+            }
+        }
+    }
+
+    fn handle_final_text(&mut self, result: Result<String>, now: Instant) {
+        let SessionState::Transcribing {
+            stopped_at,
+            emitted_live,
+        } = self.session
+        else {
+            eprintln!(
+                "cosmic-dict: ignoring stray FinalText while state is {}",
+                self.session.as_str()
+            );
+            return;
+        };
+
+        match result {
+            Ok(text) => {
+                self.session = SessionState::Idle;
+
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                // Slice 1C: always-save history, written before injection, no silent fallbacks.
+                if let Some(hist) = &self.history {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if let Err(e) = hist.append(ts, trimmed) {
+                        eprintln!("cosmic-dict: history write failed: {e:#}");
+                    }
+                }
+                let Some(to_inject) = live_final_delivery(self.mode, emitted_live, trimmed) else {
+                    return;
+                };
+
+                self.pending_inject = Some(schedule_pending_inject(
+                    to_inject.to_string(),
+                    stopped_at,
+                    self.inject_delay_ms,
+                    now,
+                    false,
+                ));
+            }
+            Err(e) => {
+                self.flash_error(&format!("Decode error: {e}"));
             }
         }
     }
@@ -855,6 +1128,9 @@ impl DaemonCtx {
     fn drain_asr_events(&mut self, worker: &AsrWorker, wayland: &mut WaylandHost) {
         while let Ok(ev) = worker.event_rx.try_recv() {
             match ev {
+                AsrEvent::LangSet { lang, result } => {
+                    self.handle_lang_set(lang, result);
+                }
                 AsrEvent::LiveChunk(Ok(chunk)) => {
                     if chunk.is_empty() {
                         continue;
@@ -874,47 +1150,8 @@ impl DaemonCtx {
                 AsrEvent::LiveChunk(Err(e)) => {
                     eprintln!("cosmic-dict: live chunk error: {e}");
                 }
-                AsrEvent::FinalText(Ok(text)) => {
-                    let (stopped_at, emitted_live) = match self.session {
-                        SessionState::Transcribing {
-                            stopped_at,
-                            emitted_live,
-                        } => (Some(stopped_at), emitted_live),
-                        _ => (None, false),
-                    };
-                    self.session = SessionState::Idle;
-
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    // Slice 1C: always-save history, written before injection, no silent fallbacks.
-                    if let Some(hist) = &self.history {
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        if let Err(e) = hist.append(ts, trimmed) {
-                            eprintln!("cosmic-dict: history write failed: {e:#}");
-                        }
-                    }
-                    let to_inject = if self.mode == DictationMode::Live && emitted_live {
-                        text.as_str()
-                    } else {
-                        trimmed
-                    };
-
-                    if let Some(stopped_at) = stopped_at {
-                        let min_delay = Duration::from_millis(self.inject_delay_ms);
-                        if let Some(remaining) = min_delay.checked_sub(stopped_at.elapsed()) {
-                            std::thread::sleep(remaining);
-                        }
-                    }
-
-                    self.deliver(wayland, to_inject, false);
-                }
-                AsrEvent::FinalText(Err(e)) => {
-                    self.flash_error(&format!("Decode error: {e}"));
+                AsrEvent::FinalText(res) => {
+                    self.handle_final_text(res, Instant::now());
                 }
             }
         }
@@ -980,6 +1217,7 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         session: SessionState::Idle,
         mode: args.mode,
         lang: args.lang,
+        pending_lang: None,
         inject_delay_ms: args.inject_delay_ms,
         wpm: args.wpm,
         history,
@@ -1193,6 +1431,7 @@ mod tests {
             session: SessionState::Idle,
             mode: DictationMode::Ptt,
             lang: "auto".into(),
+            pending_lang: None,
             inject_delay_ms: 0,
             wpm: 0,
             history: None,
@@ -1217,6 +1456,7 @@ mod tests {
             session: SessionState::Idle,
             mode: DictationMode::Ptt,
             lang: "auto".into(),
+            pending_lang: None,
             inject_delay_ms: 0,
             wpm: 0,
             history,
@@ -1319,5 +1559,287 @@ mod tests {
             }
             other => panic!("expected Daemon command, got {other:?}"),
         }
+    }
+
+    fn listening_state() -> SessionState {
+        let (_tx, rx) = std_mpsc::channel();
+        SessionState::Listening {
+            capture: AudioCapture::dummy(),
+            audio_rx: rx,
+            ptt_buffer: Vec::new(),
+            emitted_live: false,
+            feed_live_drop_count: 0,
+            rms: 0.0,
+            bands: [0.0; 3],
+        }
+    }
+
+    #[test]
+    fn type_last_refused_while_listening_or_transcribing() {
+        let worker = AsrWorker::spawn(
+            AsrEngine::load(EngineKind::Mock, None, "en-US", 4).unwrap(),
+        )
+        .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("cosmic-dict-typelast-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let h = history::History::new(dir.join("history.jsonl"));
+        h.open_checked().unwrap();
+        h.append(1, "saved transcript").unwrap();
+
+        let mut ctx = test_ctx(Some(h));
+        ctx.session = listening_state();
+        let resp = ctx.handle_ipc_command(IpcCommand::TypeLast, &worker);
+        assert!(
+            matches!(resp, IpcResponse::Err { ref error } if error.contains("listening")),
+            "{resp:?}"
+        );
+        assert!(ctx.pending_inject.is_none());
+        assert_eq!(ctx.session.as_str(), "listening");
+
+        ctx.session = SessionState::Transcribing {
+            stopped_at: Instant::now(),
+            emitted_live: false,
+        };
+        let resp = ctx.handle_ipc_command(IpcCommand::TypeLast, &worker);
+        assert!(
+            matches!(resp, IpcResponse::Err { ref error } if error.contains("transcribing")),
+            "{resp:?}"
+        );
+        assert!(ctx.pending_inject.is_none());
+        assert_eq!(ctx.session.as_str(), "transcribing");
+
+        // Defensive check inside run_pending_inject helper drops queued injection if session became busy.
+        let now = Instant::now();
+        let mut slot = Some(schedule_pending_inject(
+            "stale".to_string(),
+            now,
+            0,
+            now,
+            true,
+        ));
+        assert!(matches!(
+            poll_pending_inject(&mut slot, &ctx.session, now),
+            PendingOutcome::DroppedBusy {
+                chars: 5,
+                state: "transcribing"
+            }
+        ));
+        assert!(slot.is_none());
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_final_delivery_never_repeats_emitted_chunks() {
+        assert_eq!(
+            live_final_delivery(DictationMode::Ptt, false, "hello world"),
+            Some("hello world")
+        );
+        assert_eq!(
+            live_final_delivery(DictationMode::Ptt, true, "hello world"),
+            Some("hello world")
+        );
+        assert_eq!(
+            live_final_delivery(DictationMode::Live, false, "hello world"),
+            Some("hello world")
+        );
+        assert_eq!(
+            live_final_delivery(DictationMode::Live, true, "hello world"),
+            None
+        );
+        assert_eq!(live_final_delivery(DictationMode::Live, false, ""), None);
+    }
+
+    #[test]
+    fn set_lang_refused_while_listening() {
+        let worker = AsrWorker::spawn(
+            AsrEngine::load(EngineKind::Mock, None, "en-US", 4).unwrap(),
+        )
+        .unwrap();
+        let mut ctx = test_ctx(None);
+        ctx.lang = "en-US".into();
+        ctx.session = listening_state();
+
+        let resp = ctx.handle_ipc_command(IpcCommand::SetLang("es-US".into()), &worker);
+        assert!(
+            matches!(resp, IpcResponse::Err { ref error } if error.contains("stop recording before switching language")),
+            "{resp:?}"
+        );
+        assert_eq!(ctx.lang, "en-US");
+        assert!(ctx.pending_lang.is_none());
+
+        drop(worker);
+    }
+
+    #[test]
+    fn lang_set_event_updates_lang() {
+        let worker = AsrWorker::spawn(
+            AsrEngine::load(EngineKind::Mock, None, "auto", 4).unwrap(),
+        )
+        .unwrap();
+        let mut ctx = test_ctx(None);
+
+        let resp = ctx.handle_ipc_command(IpcCommand::SetLang("es-US".into()), &worker);
+        assert!(
+            matches!(resp, IpcResponse::Ok { ref message, .. } if message == "language change requested"),
+            "{resp:?}"
+        );
+        assert_eq!(ctx.lang, "auto");
+        assert_eq!(ctx.pending_lang.as_deref(), Some("es-US"));
+
+        let mut pfd = [libc::pollfd {
+            fd: worker.event_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let rc = unsafe { libc::poll(pfd.as_mut_ptr(), 1, 1000) };
+        assert_eq!(rc, 1);
+        worker.drain_eventfd();
+
+        match worker.event_rx.try_recv().unwrap() {
+            AsrEvent::LangSet { lang, result } => {
+                assert_eq!(lang, "es-US");
+                ctx.handle_lang_set(lang, result);
+            }
+            _ => panic!("expected AsrEvent::LangSet"),
+        }
+        assert_eq!(ctx.lang, "es-US");
+        assert!(ctx.pending_lang.is_none());
+
+        // Failure leaves self.lang unchanged and flashes an OSD error when idle.
+        ctx.pending_lang = Some("fr-FR".into());
+        ctx.handle_lang_set("fr-FR".into(), Err("unsupported".into()));
+        assert_eq!(ctx.lang, "es-US");
+        assert!(ctx.pending_lang.is_none());
+        assert_eq!(ctx.osd_view().visual, OsdVisualState::FlashError);
+
+        drop(worker);
+    }
+
+    #[test]
+    fn ipc_line_cap_rejects_oversized_request() {
+        let ok_payload = format!("{}\n", r#"{"cmd":"status"}"#);
+        let mut ok_reader = BufReader::new(ok_payload.as_bytes());
+        assert_eq!(
+            read_bounded_ipc_line(&mut ok_reader, IPC_MAX_LINE_BYTES).unwrap(),
+            ok_payload
+        );
+
+        let exact_payload = "a".repeat(IPC_MAX_LINE_BYTES - 1) + "\n";
+        assert_eq!(exact_payload.len(), IPC_MAX_LINE_BYTES);
+        let mut exact_reader = BufReader::new(exact_payload.as_bytes());
+        assert_eq!(
+            read_bounded_ipc_line(&mut exact_reader, IPC_MAX_LINE_BYTES).unwrap(),
+            exact_payload
+        );
+
+        let oversized = "a".repeat(IPC_MAX_LINE_BYTES) + "\n";
+        assert_eq!(oversized.len(), IPC_MAX_LINE_BYTES + 1);
+        let mut over_reader = BufReader::new(oversized.as_bytes());
+        assert_eq!(
+            read_bounded_ipc_line(&mut over_reader, IPC_MAX_LINE_BYTES),
+            Err(IpcReadError::TooLong)
+        );
+
+        let oversized_no_nl = "b".repeat(IPC_MAX_LINE_BYTES + 128);
+        let mut over_no_nl_reader = BufReader::new(oversized_no_nl.as_bytes());
+        assert_eq!(
+            read_bounded_ipc_line(&mut over_no_nl_reader, IPC_MAX_LINE_BYTES),
+            Err(IpcReadError::TooLong)
+        );
+
+        let mut empty_reader = BufReader::new(&[][..]);
+        assert_eq!(
+            read_bounded_ipc_line(&mut empty_reader, IPC_MAX_LINE_BYTES),
+            Err(IpcReadError::Eof)
+        );
+    }
+
+    #[test]
+    fn final_text_ignored_outside_transcribing() {
+        let dir =
+            std::env::temp_dir().join(format!("cosmic-dict-stray-final-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hist_path = dir.join("history.jsonl");
+        let h = history::History::new(hist_path.clone());
+        h.open_checked().unwrap();
+
+        let mut ctx = test_ctx(Some(h));
+        let now = Instant::now();
+
+        // Idle -> ignored
+        ctx.handle_final_text(Ok("stray idle".into()), now);
+        assert!(matches!(ctx.session, SessionState::Idle));
+        assert!(ctx.pending_inject.is_none());
+
+        // Listening -> session preserved, no delivery, no history
+        ctx.session = listening_state();
+        ctx.handle_final_text(Ok("stray listening".into()), now);
+        assert_eq!(ctx.session.as_str(), "listening");
+        assert!(ctx.pending_inject.is_none());
+
+        ctx.handle_final_text(Err(anyhow!("stray err")), now);
+        assert_eq!(ctx.session.as_str(), "listening");
+        assert!(ctx.pending_inject.is_none());
+
+        // Flashing -> ignored
+        ctx.session = SessionState::Flashing {
+            deadline: now + Duration::from_secs(1),
+            is_error: true,
+        };
+        ctx.handle_final_text(Ok("stray flashing".into()), now);
+        assert_eq!(ctx.osd_view().visual, OsdVisualState::FlashError);
+        assert!(ctx.pending_inject.is_none());
+
+        let check = history::History::new(hist_path);
+        assert_eq!(check.last_raw().unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_delivery_respects_due_time() {
+        let stopped_at = Instant::now();
+        let before_due = stopped_at + Duration::from_millis(50);
+        let at_due = stopped_at + Duration::from_millis(180);
+
+        let mut slot = Some(schedule_pending_inject(
+            "hello cosmic".to_string(),
+            stopped_at,
+            180,
+            before_due,
+            false,
+        ));
+
+        assert!(matches!(
+            poll_pending_inject(&mut slot, &SessionState::Idle, before_due),
+            PendingOutcome::NotDue
+        ));
+        assert!(slot.is_some(), "pending inject must remain queued until due");
+
+        match poll_pending_inject(&mut slot, &SessionState::Idle, at_due) {
+            PendingOutcome::Ready(pending) => {
+                assert_eq!(pending.text, "hello cosmic");
+                assert!(!pending.last);
+            }
+            _ => panic!("expected Ready once due time reached"),
+        }
+        assert!(slot.is_none());
+
+        // When stop->decode already exceeded inject_delay_ms, due clamps to now (ready immediately).
+        let later = stopped_at + Duration::from_millis(300);
+        let mut immediate_slot = Some(schedule_pending_inject(
+            "fast".to_string(),
+            stopped_at,
+            180,
+            later,
+            false,
+        ));
+        assert!(matches!(
+            poll_pending_inject(&mut immediate_slot, &SessionState::Idle, later),
+            PendingOutcome::Ready(_)
+        ));
     }
 }

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
@@ -19,6 +19,7 @@ pub struct AudioFrame {
 pub struct AudioCapture {
     child: Option<Child>,
     reader_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
 }
 
 /// Fail loudly at startup if `pw-record` cannot be executed.
@@ -51,7 +52,7 @@ impl AudioCapture {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .context("Failed to spawn `pw-record` (is PipeWire installed?)")?;
 
@@ -59,6 +60,10 @@ impl AudioCapture {
             .stdout
             .take()
             .context("pw-record did not provide stdout")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("pw-record did not provide stderr")?;
         let (tx, rx) = mpsc::channel();
 
         let reader_thread = thread::Builder::new()
@@ -68,10 +73,18 @@ impl AudioCapture {
             })
             .context("Failed to spawn PipeWire reader thread")?;
 
+        let stderr_thread = thread::Builder::new()
+            .name("pw-audio-stderr".into())
+            .spawn(move || {
+                read_stderr_loop(stderr);
+            })
+            .context("Failed to spawn PipeWire stderr thread")?;
+
         Ok((
             Self {
                 child: Some(child),
                 reader_thread: Some(reader_thread),
+                stderr_thread: Some(stderr_thread),
             },
             rx,
         ))
@@ -83,11 +96,22 @@ impl AudioCapture {
 
     fn shutdown(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Err(e) = child.kill() {
+                eprintln!("cosmic-dict: warning: pw-record kill failed: {e}");
+            }
+            if let Err(e) = child.wait() {
+                eprintln!("cosmic-dict: warning: pw-record wait failed: {e}");
+            }
         }
         if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                eprintln!("cosmic-dict: warning: pw-audio-reader thread panicked");
+            }
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            if handle.join().is_err() {
+                eprintln!("cosmic-dict: warning: pw-audio-stderr thread panicked");
+            }
         }
     }
 }
@@ -182,6 +206,28 @@ fn read_pcm_loop<R: Read>(mut reader: R, tx: mpsc::Sender<AudioFrame>) {
     }
 }
 
+fn read_stderr_loop<R: Read>(reader: R) {
+    let mut buf_reader = BufReader::new(reader);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match buf_reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    eprintln!("cosmic-dict: pw-record: {trimmed}");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("cosmic-dict: warning: pw-record stderr read failed: {e}");
+                break;
+            }
+        }
+    }
+}
+
 /// Convert raw little-endian f32 PCM bytes into sample floats. Trailing incomplete bytes (<4) are ignored.
 pub fn pcm_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
     bytes
@@ -190,20 +236,29 @@ pub fn pcm_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Compute perceptual RMS meter level normalized to `0.0..=1.0`.
-#[allow(dead_code)]
-pub fn compute_rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
+#[cfg(test)]
+impl AudioCapture {
+    pub fn dummy() -> Self {
+        Self {
+            child: None,
+            reader_thread: None,
+            stderr_thread: None,
+        }
     }
-    let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
-    let rms = (sum_sq / samples.len() as f32).sqrt();
-    (rms * 4.5).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compute_rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
+        let rms = (sum_sq / samples.len() as f32).sqrt();
+        (rms * 4.5).clamp(0.0, 1.0)
+    }
 
     #[test]
     fn pcm_decoding_handles_complete_and_partial_bytes() {

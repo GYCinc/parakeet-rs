@@ -291,6 +291,7 @@ fn send_xkb_keymap(vk: &ZwpVirtualKeyboardV1, keymap: &str) -> Result<()> {
         .truncate(true)
         .open(&path)
         .context("Failed to create temporary XKB keymap file")?;
+    // intentionally ignored: temp keymap file is already open via fd; best-effort unlink
     let _ = std::fs::remove_file(&path);
     file.write_all(&bytes)?;
     file.flush()?;

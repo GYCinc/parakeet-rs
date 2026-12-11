@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -54,19 +55,16 @@ pub enum Response {
     },
 }
 
-/// Default per-user Unix socket path (`$XDG_RUNTIME_DIR/cosmic-dict.sock`, falling back to `/tmp`).
-pub fn default_socket_path() -> PathBuf {
+/// Default per-user Unix socket path (`$XDG_RUNTIME_DIR/cosmic-dict.sock`).
+///
+/// Fails loud (no silent `/tmp` fallback) when `XDG_RUNTIME_DIR` is unset or empty.
+pub fn default_socket_path() -> Result<PathBuf> {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
         if !runtime_dir.is_empty() {
-            return PathBuf::from(runtime_dir).join("cosmic-dict.sock");
+            return Ok(PathBuf::from(runtime_dir).join("cosmic-dict.sock"));
         }
     }
-    if let Ok(user) = std::env::var("USER") {
-        if !user.is_empty() {
-            return PathBuf::from(format!("/tmp/cosmic-dict-{user}.sock"));
-        }
-    }
-    PathBuf::from("/tmp/cosmic-dict.sock")
+    bail!("XDG_RUNTIME_DIR is unset or empty — cannot determine default IPC socket path; pass --socket <PATH>")
 }
 
 /// Send a single newline-delimited JSON command to the running daemon and parse its response.
@@ -107,8 +105,6 @@ fn try_flock_exclusive(file: &File) -> std::io::Result<bool> {
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
         Some(libc::EWOULDBLOCK) => Ok(false),
-        #[allow(unreachable_patterns)]
-        Some(libc::EAGAIN) => Ok(false),
         _ => Err(err),
     }
 }
@@ -144,6 +140,7 @@ impl SocketGuard {
             if !replace {
                 bail!("cosmic-dict daemon is already running at {}", socket.display());
             }
+            // intentionally ignored: previous daemon may already be exiting; the flock retry loop below enforces shutdown
             let _ = send_command(socket, &Command::Quit);
             let mut acquired = false;
             for _ in 0..75 {
@@ -169,6 +166,8 @@ impl SocketGuard {
 
         let listener = UnixListener::bind(socket)
             .with_context(|| format!("Failed to bind Unix socket {}", socket.display()))?;
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed to set 0600 permissions on socket {}", socket.display()))?;
         listener
             .set_nonblocking(true)
             .context("Failed to set Unix socket listener nonblocking")?;
@@ -195,6 +194,7 @@ impl SocketGuard {
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
+        // intentionally ignored: Drop cannot return errors and the socket may already be unlinked
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -338,6 +338,18 @@ mod tests {
 
         drop(new_guard);
         assert!(!sock.exists(), "new SocketGuard Drop must unlink socket");
+        let _ = std::fs::remove_file(&lock);
+    }
+
+    #[test]
+    fn socket_is_created_0600() {
+        let sock = temp_sock("mode0600");
+        let lock = lock_path_for(&sock);
+        let guard = SocketGuard::bind(&sock, false).expect("bind should succeed");
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "socket permissions must be 0600, got {mode:o}");
+        drop(guard);
+        assert!(!sock.exists(), "SocketGuard Drop must unlink socket");
         let _ = std::fs::remove_file(&lock);
     }
 }
